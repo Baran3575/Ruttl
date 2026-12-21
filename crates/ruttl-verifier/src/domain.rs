@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use ruttl_frontend::ast::{BinOp, Expr, ExprKind};
+use ruttl_frontend::ast::{BinOp, Expr, ExprKind, UnaryOp};
 
 /// Closed integer interval `[lo, hi]` with `None` representing +/- infinity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +100,7 @@ pub struct ConstraintEnv {
     pub intervals: HashMap<String, Interval>,
     /// Slices proven to have equal length.
     pub equal_lens: HashMap<String, HashSet<String>>,
-    /// Variables proven to satisfy `0 <= var < slice.len()`.
+    /// Variables proven to satisfy `var < slice.len()`.
     pub lt_slice_len: HashMap<String, HashSet<String>>,
     /// Proven minimum length of a slice (`slice.len() >= k`).
     pub min_slice_len: HashMap<String, i64>,
@@ -159,8 +159,8 @@ impl ConstraintEnv {
             } => {
                 if let (Some(a), Some(b)) = (slice_len_target(lhs), slice_len_target(rhs)) {
                     self.add_equal_len(&a, &b);
-                } else if let (ExprKind::Ident(v), ExprKind::IntLit(k)) = (&lhs.kind, &rhs.kind) {
-                    self.set_interval(v.clone(), Interval::exact(*k));
+                } else if let (ExprKind::Ident(v), Some(k)) = (&lhs.kind, int_lit_value(rhs)) {
+                    self.set_interval(v.clone(), Interval::exact(k));
                 }
             }
             ExprKind::Binary {
@@ -170,16 +170,7 @@ impl ConstraintEnv {
             } => {
                 if let (ExprKind::Ident(v), Some(slice)) = (&lhs.kind, slice_len_target(rhs)) {
                     self.assert_var_lt_slice_len(v, &slice);
-                    // Non-negative index assumption for unsigned usize params
-                    let cur = self.get_interval(v);
-                    self.set_interval(
-                        v.clone(),
-                        Interval {
-                            lo: Some(cur.lo.map_or(0, |l| l.max(0))),
-                            hi: cur.hi,
-                        },
-                    );
-                } else if let (ExprKind::Ident(v), ExprKind::IntLit(k)) = (&lhs.kind, &rhs.kind) {
+                } else if let (ExprKind::Ident(v), Some(k)) = (&lhs.kind, int_lit_value(rhs)) {
                     let cur = self.get_interval(v);
                     let hi = k.saturating_sub(1);
                     self.set_interval(
@@ -189,6 +180,41 @@ impl ConstraintEnv {
                             hi: Some(cur.hi.map_or(hi, |h| h.min(hi))),
                         },
                     );
+                } else if let (Some(k), ExprKind::Ident(v)) = (int_lit_value(lhs), &rhs.kind) {
+                    let cur = self.get_interval(v);
+                    let lo = k.saturating_add(1);
+                    self.set_interval(
+                        v.clone(),
+                        Interval {
+                            lo: Some(cur.lo.map_or(lo, |l| l.max(lo))),
+                            hi: cur.hi,
+                        },
+                    );
+                }
+            }
+            ExprKind::Binary {
+                op: BinOp::Le,
+                lhs,
+                rhs,
+            } => {
+                if let (ExprKind::Ident(v), Some(k)) = (&lhs.kind, int_lit_value(rhs)) {
+                    let cur = self.get_interval(v);
+                    self.set_interval(
+                        v.clone(),
+                        Interval {
+                            lo: cur.lo,
+                            hi: Some(cur.hi.map_or(k, |h| h.min(k))),
+                        },
+                    );
+                } else if let (Some(k), ExprKind::Ident(v)) = (int_lit_value(lhs), &rhs.kind) {
+                    let cur = self.get_interval(v);
+                    self.set_interval(
+                        v.clone(),
+                        Interval {
+                            lo: Some(cur.lo.map_or(k, |l| l.max(k))),
+                            hi: cur.hi,
+                        },
+                    );
                 }
             }
             ExprKind::Binary {
@@ -196,15 +222,15 @@ impl ConstraintEnv {
                 lhs,
                 rhs,
             } => {
-                if let (Some(slice), ExprKind::IntLit(k)) = (slice_len_target(lhs), &rhs.kind) {
+                if let (Some(slice), Some(k)) = (slice_len_target(lhs), int_lit_value(rhs)) {
                     let e = self.min_slice_len.entry(slice).or_insert(0);
-                    *e = (*e).max(*k);
-                } else if let (ExprKind::Ident(v), ExprKind::IntLit(k)) = (&lhs.kind, &rhs.kind) {
+                    *e = (*e).max(k);
+                } else if let (ExprKind::Ident(v), Some(k)) = (&lhs.kind, int_lit_value(rhs)) {
                     let cur = self.get_interval(v);
                     self.set_interval(
                         v.clone(),
                         Interval {
-                            lo: Some(cur.lo.map_or(*k, |l| l.max(*k))),
+                            lo: Some(cur.lo.map_or(k, |l| l.max(k))),
                             hi: cur.hi,
                         },
                     );
@@ -215,10 +241,10 @@ impl ConstraintEnv {
                 lhs,
                 rhs,
             } => {
-                if let (Some(slice), ExprKind::IntLit(k)) = (slice_len_target(lhs), &rhs.kind) {
+                if let (Some(slice), Some(k)) = (slice_len_target(lhs), int_lit_value(rhs)) {
                     let e = self.min_slice_len.entry(slice).or_insert(0);
                     *e = (*e).max(k.saturating_add(1));
-                } else if let (ExprKind::Ident(v), ExprKind::IntLit(k)) = (&lhs.kind, &rhs.kind) {
+                } else if let (ExprKind::Ident(v), Some(k)) = (&lhs.kind, int_lit_value(rhs)) {
                     let cur = self.get_interval(v);
                     let lo = k.saturating_add(1);
                     self.set_interval(
@@ -266,4 +292,15 @@ pub fn slice_len_target(expr: &Expr) -> Option<String> {
         }
     }
     None
+}
+
+fn int_lit_value(expr: &Expr) -> Option<i64> {
+    match &expr.kind {
+        ExprKind::IntLit(k) => Some(*k),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => int_lit_value(expr).and_then(i64::checked_neg),
+        _ => None,
+    }
 }

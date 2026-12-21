@@ -1,4 +1,4 @@
-use ruttl_frontend::ast::{TypeRef, UnaryOp};
+use ruttl_frontend::ast::{ContractKind, Expr, ExprKind, TypeRef, UnaryOp};
 use ruttl_mir::{LoopBound, MirFunction, MirProgram, MirStmt, Operand, Rvalue};
 
 /// Emits compilable Rust source code from a verified Ruttl MIR program.
@@ -42,8 +42,74 @@ fn emit_function(func: &MirFunction, use_unchecked: bool, out: &mut String) {
         func.name,
         params.join(", ")
     ));
+    for contract in &func.contracts {
+        if let ContractKind::Requires(expr) = &contract.kind {
+            let cond = emit_contract_expr(expr);
+            let msg = format!("contract violation: {cond}");
+            out.push_str(&format!("    assert!({cond}, {msg:?});\n"));
+        }
+    }
     emit_stmts(&func.body, 1, use_unchecked, out);
     out.push_str("}\n");
+}
+
+fn emit_contract_expr(expr: &Expr) -> String {
+    match &expr.kind {
+        ExprKind::IntLit(v) => v.to_string(),
+        ExprKind::FloatLit(v) => {
+            if v.is_finite() && v.fract() == 0.0 {
+                format!("{v:.1}")
+            } else {
+                v.to_string()
+            }
+        }
+        ExprKind::BoolLit(b) => b.to_string(),
+        ExprKind::StrLit(s) => format!("{s:?}"),
+        ExprKind::Ident(name) => name.clone(),
+        ExprKind::Unary { op, expr } => {
+            let sym = match op {
+                UnaryOp::Neg => "-",
+                UnaryOp::Not => "!",
+            };
+            format!("({sym}{})", emit_contract_expr(expr))
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            format!(
+                "({} {} {})",
+                emit_contract_expr(lhs),
+                op.as_str(),
+                emit_contract_expr(rhs)
+            )
+        }
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            let recv = emit_contract_expr(receiver);
+            let rendered: Vec<String> = args.iter().map(emit_contract_expr).collect();
+            format!("{recv}.{method}({})", rendered.join(", "))
+        }
+        ExprKind::Cast { expr, ty } => {
+            format!("({} as {})", emit_contract_expr(expr), ty.to_rust_string())
+        }
+        ExprKind::Index { base, index } => {
+            format!(
+                "{}[{}]",
+                emit_contract_expr(base),
+                emit_contract_expr(index)
+            )
+        }
+        ExprKind::Call { callee, args } => {
+            let rendered: Vec<String> = args.iter().map(emit_contract_expr).collect();
+            format!("{callee}({})", rendered.join(", "))
+        }
+        ExprKind::ArrayLit(elems) => {
+            let rendered: Vec<String> = elems.iter().map(emit_contract_expr).collect();
+            format!("[{}]", rendered.join(", "))
+        }
+        ExprKind::If { .. } => "true".to_string(),
+    }
 }
 
 fn emit_stmts(stmts: &[MirStmt], indent: usize, use_unchecked: bool, out: &mut String) {
