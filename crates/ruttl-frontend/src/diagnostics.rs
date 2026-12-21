@@ -28,13 +28,17 @@ impl Span {
 
     /// Computes 1-based (line, column) for `self.start` in `source`.
     pub fn line_col(self, source: &str) -> (usize, usize) {
-        let clamped = self.start.min(source.len());
+        let mut clamped = self.start.min(source.len());
+        while clamped > 0 && !source.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
         let prefix = &source[..clamped];
         let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-        let col = match prefix.rfind('\n') {
-            Some(pos) => clamped - pos,
-            None => clamped + 1,
+        let line_start = match prefix.rfind('\n') {
+            Some(pos) => pos + 1,
+            None => 0,
         };
+        let col = prefix[line_start..].chars().count() + 1;
         (line, col)
     }
 }

@@ -4,7 +4,7 @@ pub mod domain;
 pub use checker::{
     verify_program, FunctionVerification, VerificationError, VerificationKind, VerificationReport,
 };
-pub use domain::{ConstraintEnv, Interval};
+pub use domain::{ConstraintEnv, IntType, Interval};
 
 #[cfg(test)]
 mod tests {
@@ -16,7 +16,6 @@ mod tests {
     fn verifies_valid_contract_and_bce() {
         let src = r#"
             #[requires(a.len() == b.len())]
-            #[total]
             pub fn dot(a: &[i64], b: &[i64]) -> i64 {
                 let mut acc: i64 = 0;
                 for i in 0..a.len() {

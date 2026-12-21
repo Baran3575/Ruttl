@@ -11,7 +11,6 @@ use ruttl_verifier::{verify_program, VerificationKind};
 fn transitive_equal_lengths_prove_all_bounds_checks() {
     let src = r#"
         #[requires(a.len() == b.len() && b.len() == c.len())]
-        #[total]
         pub fn tri_sum(a: &[i64], b: &[i64], c: &[i64]) -> i64 {
             let mut acc: i64 = 0;
             for i in 0..a.len() {
@@ -35,7 +34,6 @@ fn transitive_equal_lengths_prove_all_bounds_checks() {
 fn constant_index_with_min_length_contract_is_verified() {
     let src = r#"
         #[requires(buf.len() >= 4)]
-        #[total]
         pub fn first_plus_fourth(buf: &[i64]) -> i64 {
             return buf[0] + buf[3];
         }
@@ -99,7 +97,7 @@ fn verifier_rejects_unknown_contract_identifier() {
 #[test]
 fn verifier_proves_arithmetic_postcondition() {
     let src = r#"
-        #[requires(x >= 10)]
+        #[requires(x >= 10 && x <= 1000)]
         #[ensures(result >= 15)]
         #[total]
         pub fn add_five(x: i64) -> i64 {
@@ -117,7 +115,6 @@ fn verifier_proves_arithmetic_postcondition() {
 fn boundary_assert_emitted_and_panics_safely_on_contract_violation() {
     let src = r#"
         #[requires(a.len() == b.len())]
-        #[total]
         pub fn dot_unchecked_boundary(a: &[i64], b: &[i64]) -> i64 {
             let mut acc: i64 = 0;
             for i in 0..a.len() {
@@ -911,4 +908,344 @@ fn compile_source_with_verify_false_never_emits_unchecked_or_unsafe() {
         "verify=false must emit checked loop indexing:\n{}",
         artifact.emitted_rust
     );
+}
+
+#[test]
+fn postcondition_fails_closed_on_unsupported_shapes_and_operators() {
+    let unsupported_cases = [
+        r#"
+            #[ensures(result >= x)]
+            pub fn rel_post(x: i64) -> i64 {
+                return x;
+            }
+        "#,
+        r#"
+            #[ensures(result + 1)]
+            pub fn non_cmp_op(x: i64) -> i64 {
+                return x;
+            }
+        "#,
+        r#"
+            #[ensures(true)]
+            pub fn literal_post(x: i64) -> i64 {
+                return x;
+            }
+        "#,
+    ];
+
+    for src in unsupported_cases {
+        let ast = parse_source(src).unwrap();
+        let mir = Lowerer::lower_program(&ast);
+        let report = verify_program(&mir);
+        assert!(
+            !report.is_ok(),
+            "unsupported postcondition must fail closed:\n{src}"
+        );
+        assert!(
+            report.functions[0]
+                .errors
+                .iter()
+                .any(|e| e.kind == VerificationKind::Postcondition),
+            "expected Postcondition error for:\n{src}\ngot: {:?}",
+            report.functions[0].errors
+        );
+    }
+}
+
+#[test]
+fn postcondition_supports_ne_only_when_interval_excludes_constant() {
+    let proven_src = r#"
+        #[requires(x >= 1 && x <= 100)]
+        #[ensures(result != 0)]
+        #[total]
+        pub fn nonzero(x: i64) -> i64 {
+            return x;
+        }
+    "#;
+    let ast = parse_source(proven_src).unwrap();
+    let mir = Lowerer::lower_program(&ast);
+    let report = verify_program(&mir);
+    assert!(report.is_ok(), "errors: {:?}", report.functions);
+
+    let unproven_src = r#"
+        #[requires(x >= -1 && x <= 1)]
+        #[ensures(result != 0)]
+        pub fn maybe_zero(x: i64) -> i64 {
+            return x;
+        }
+    "#;
+    let ast = parse_source(unproven_src).unwrap();
+    let mir = Lowerer::lower_program(&ast);
+    let report = verify_program(&mir);
+    assert!(!report.is_ok());
+    assert!(report.functions[0]
+        .errors
+        .iter()
+        .any(|e| e.kind == VerificationKind::Postcondition));
+}
+
+#[test]
+fn unchecked_index_read_in_if_and_while_conditions_is_rejected() {
+    use ruttl_frontend::ast::TypeRef;
+    use ruttl_mir::{MirFunction, MirParam, MirProgram, Operand};
+
+    let make_prog = |stmt: MirStmt| MirProgram {
+        functions: vec![MirFunction {
+            is_pub: true,
+            name: "cond_oob".to_string(),
+            params: vec![
+                MirParam {
+                    name: "a".to_string(),
+                    mutable: false,
+                    ty: TypeRef::Slice {
+                        mutable: false,
+                        elem: Box::new(TypeRef::Named("bool".to_string())),
+                    },
+                },
+                MirParam {
+                    name: "idx".to_string(),
+                    mutable: false,
+                    ty: TypeRef::Named("usize".to_string()),
+                },
+            ],
+            ret_ty: TypeRef::Named("i64".to_string()),
+            contracts: Vec::new(),
+            locals: Vec::new(),
+            body: vec![stmt, MirStmt::Return(Some(Operand::ConstInt(0)))],
+        }],
+    };
+
+    let if_prog = make_prog(MirStmt::If {
+        cond: Rvalue::IndexRead {
+            slice: "a".to_string(),
+            index: Operand::Var("idx".to_string()),
+            checked: false,
+        },
+        then_body: Vec::new(),
+        else_body: Vec::new(),
+    });
+    let if_report = verify_program(&if_prog);
+    assert!(!if_report.is_ok());
+    assert!(if_report.functions[0]
+        .errors
+        .iter()
+        .any(|e| e.kind == VerificationKind::BoundsSoundness));
+
+    let while_prog = make_prog(MirStmt::WhileLoop {
+        cond: Rvalue::IndexRead {
+            slice: "a".to_string(),
+            index: Operand::Var("idx".to_string()),
+            checked: false,
+        },
+        body: Vec::new(),
+    });
+    let while_report = verify_program(&while_prog);
+    assert!(!while_report.is_ok());
+    assert!(while_report.functions[0]
+        .errors
+        .iter()
+        .any(|e| e.kind == VerificationKind::BoundsSoundness));
+}
+
+#[test]
+fn signed_var_lt_len_does_not_imply_non_negative_postcondition() {
+    let bad_src = r#"
+        #[requires(x < a.len())]
+        #[ensures(result >= 0)]
+        pub fn signed_lt_len(a: &[i64], x: i64) -> i64 {
+            return x;
+        }
+    "#;
+    let ast = parse_source(bad_src).unwrap();
+    let mir = Lowerer::lower_program(&ast);
+    let report = verify_program(&mir);
+    assert!(!report.is_ok());
+    assert!(report.functions[0]
+        .errors
+        .iter()
+        .any(|e| e.kind == VerificationKind::Postcondition));
+
+    let good_src = r#"
+        #[requires(x >= 0 && x < a.len())]
+        #[ensures(result >= 0)]
+        pub fn signed_nonneg_lt_len(a: &[i64], x: i64) -> i64 {
+            return x;
+        }
+    "#;
+    let ast = parse_source(good_src).unwrap();
+    let mir = Lowerer::lower_program(&ast);
+    let report = verify_program(&mir);
+    assert!(report.is_ok(), "errors: {:?}", report.functions);
+}
+
+#[test]
+fn add_five_without_upper_bound_fails_postcondition_and_totality() {
+    let src = r#"
+        #[requires(x >= 10)]
+        #[ensures(result >= 15)]
+        #[total]
+        pub fn add_five_unbounded(x: i64) -> i64 {
+            let y: i64 = x + 5;
+            return y;
+        }
+    "#;
+    let ast = parse_source(src).unwrap();
+    let mir = Lowerer::lower_program(&ast);
+    let report = verify_program(&mir);
+    assert!(!report.is_ok());
+    let kinds: Vec<_> = report.functions[0].errors.iter().map(|e| e.kind).collect();
+    assert!(
+        kinds.contains(&VerificationKind::Postcondition),
+        "expected Postcondition error, got: {:?}",
+        report.functions[0].errors
+    );
+    assert!(
+        kinds.contains(&VerificationKind::Totality),
+        "expected Totality error, got: {:?}",
+        report.functions[0].errors
+    );
+}
+
+#[test]
+fn narrow_u8_overflow_widens_interval_and_fails_totality() {
+    let src = r#"
+        #[requires(x >= 10)]
+        #[ensures(result >= 11)]
+        #[total]
+        pub fn inc_u8(x: u8) -> u8 {
+            let y: u8 = x + 1;
+            return y;
+        }
+    "#;
+    let ast = parse_source(src).unwrap();
+    let mir = Lowerer::lower_program(&ast);
+    let report = verify_program(&mir);
+    assert!(!report.is_ok());
+    let kinds: Vec<_> = report.functions[0].errors.iter().map(|e| e.kind).collect();
+    assert!(kinds.contains(&VerificationKind::Postcondition));
+    assert!(kinds.contains(&VerificationKind::Totality));
+}
+
+#[test]
+fn total_rejects_direct_and_mutual_recursion_and_non_total_calls() {
+    let direct_src = r#"
+        #[total]
+        pub fn spin(x: i64) -> i64 {
+            return spin(x);
+        }
+    "#;
+    let direct_report = verify_program(&Lowerer::lower_program(&parse_source(direct_src).unwrap()));
+    assert!(!direct_report.is_ok());
+    assert!(direct_report.functions[0]
+        .errors
+        .iter()
+        .any(|e| e.kind == VerificationKind::Totality));
+
+    let mutual_src = r#"
+        #[total]
+        pub fn ping(x: i64) -> i64 {
+            return pong(x);
+        }
+
+        #[total]
+        pub fn pong(x: i64) -> i64 {
+            return ping(x);
+        }
+    "#;
+    let mutual_report = verify_program(&Lowerer::lower_program(&parse_source(mutual_src).unwrap()));
+    assert!(!mutual_report.is_ok());
+    assert!(mutual_report.functions[0]
+        .errors
+        .iter()
+        .any(|e| e.kind == VerificationKind::Totality));
+    assert!(mutual_report.functions[1]
+        .errors
+        .iter()
+        .any(|e| e.kind == VerificationKind::Totality));
+
+    let non_total_callee_src = r#"
+        fn may_diverge(x: i64) -> i64 {
+            while x > 0 {
+                return x;
+            }
+            return 0;
+        }
+
+        #[total]
+        pub fn caller(x: i64) -> i64 {
+            return may_diverge(x);
+        }
+    "#;
+    let non_total_report = verify_program(&Lowerer::lower_program(
+        &parse_source(non_total_callee_src).unwrap(),
+    ));
+    assert!(!non_total_report.is_ok());
+    assert!(non_total_report.functions[1]
+        .errors
+        .iter()
+        .any(|e| e.kind == VerificationKind::Totality));
+}
+
+#[test]
+fn total_rejects_division_by_zero_min_div_neg_one_and_checked_indexing() {
+    let div_zero_src = r#"
+        #[total]
+        pub fn bad_div(x: i64, d: i64) -> i64 {
+            return x / d;
+        }
+    "#;
+    let div_report = verify_program(&Lowerer::lower_program(
+        &parse_source(div_zero_src).unwrap(),
+    ));
+    assert!(!div_report.is_ok());
+    assert!(div_report.functions[0]
+        .errors
+        .iter()
+        .any(|e| e.kind == VerificationKind::Totality));
+
+    let safe_div_src = r#"
+        #[requires(d >= 1)]
+        #[total]
+        pub fn safe_div(x: i64, d: i64) -> i64 {
+            return x / d;
+        }
+    "#;
+    let safe_div_report = verify_program(&Lowerer::lower_program(
+        &parse_source(safe_div_src).unwrap(),
+    ));
+    assert!(
+        safe_div_report.is_ok(),
+        "errors: {:?}",
+        safe_div_report.functions
+    );
+
+    let min_div_src = r#"
+        #[requires(d != 0)]
+        #[total]
+        pub fn min_div_neg_one(x: i64, d: i64) -> i64 {
+            return x / d;
+        }
+    "#;
+    let min_div_report =
+        verify_program(&Lowerer::lower_program(&parse_source(min_div_src).unwrap()));
+    assert!(!min_div_report.is_ok());
+    assert!(min_div_report.functions[0]
+        .errors
+        .iter()
+        .any(|e| e.kind == VerificationKind::Totality));
+
+    let checked_idx_src = r#"
+        #[total]
+        pub fn unchecked_total(a: &[i64], idx: usize) -> i64 {
+            return a[idx];
+        }
+    "#;
+    let mut mir = Lowerer::lower_program(&parse_source(checked_idx_src).unwrap());
+    optimize_program(&mut mir, OptConfig::for_level(3));
+    let idx_report = verify_program(&mir);
+    assert!(!idx_report.is_ok());
+    assert!(idx_report.functions[0]
+        .errors
+        .iter()
+        .any(|e| e.kind == VerificationKind::Totality));
 }

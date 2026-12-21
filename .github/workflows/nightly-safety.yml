@@ -1,0 +1,219 @@
+name: Nightly Safety (Sanitizers & Fuzzing)
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: "Time budget in seconds per nightly fuzz target"
+        required: false
+        default: "30"
+        type: string
+      fuzz_seed:
+        description: "Optional u64 seed (decimal or 0x hex) to reproduce a fuzz run"
+        required: false
+        default: ""
+        type: string
+
+env:
+  CARGO_TERM_COLOR: always
+  PINNED_NIGHTLY: nightly-2026-12-01
+  TARGET_TRIPLE: x86_64-unknown-linux-gnu
+
+jobs:
+  asan:
+    name: AddressSanitizer (ASan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned nightly Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.PINNED_NIGHTLY }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: asan-${{ env.PINNED_NIGHTLY }}
+
+      - name: Run workspace tests under AddressSanitizer
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="-Z sanitizer=address" \
+          RUSTDOCFLAGS="-Z sanitizer=address" \
+          ASAN_OPTIONS="detect_leaks=0" \
+          cargo test --workspace --target "${TARGET_TRIPLE}" 2>&1 | tee asan.log
+
+      - name: Upload ASan log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asan-failure-log
+          path: asan.log
+          if-no-files-found: ignore
+
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "### AddressSanitizer (ASan) — ${{ job.status }}"
+            echo "- Toolchain: \`${PINNED_NIGHTLY}\`"
+            echo "- Command: \`RUSTFLAGS=\"-Z sanitizer=address\" RUSTDOCFLAGS=\"-Z sanitizer=address\" ASAN_OPTIONS=\"detect_leaks=0\" cargo +${PINNED_NIGHTLY} test --workspace --target ${TARGET_TRIPLE}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  lsan:
+    name: LeakSanitizer (LSan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned nightly Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.PINNED_NIGHTLY }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: lsan-${{ env.PINNED_NIGHTLY }}
+
+      - name: Run workspace tests under LeakSanitizer
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="-Z sanitizer=leak" \
+          RUSTDOCFLAGS="-Z sanitizer=leak" \
+          cargo test --workspace --target "${TARGET_TRIPLE}" 2>&1 | tee lsan.log
+
+      - name: Upload LSan log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lsan-failure-log
+          path: lsan.log
+          if-no-files-found: ignore
+
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "### LeakSanitizer (LSan) — ${{ job.status }}"
+            echo "- Toolchain: \`${PINNED_NIGHTLY}\`"
+            echo "- Command: \`RUSTFLAGS=\"-Z sanitizer=leak\" RUSTDOCFLAGS=\"-Z sanitizer=leak\" cargo +${PINNED_NIGHTLY} test --workspace --target ${TARGET_TRIPLE}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  tsan:
+    name: ThreadSanitizer (TSan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned nightly Rust toolchain with rust-src
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.PINNED_NIGHTLY }}
+          components: rust-src
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: tsan-${{ env.PINNED_NIGHTLY }}
+
+      - name: Run workspace tests under ThreadSanitizer
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="-Z sanitizer=thread" \
+          RUSTDOCFLAGS="-Z sanitizer=thread" \
+          cargo test --workspace -Z build-std --target "${TARGET_TRIPLE}" 2>&1 | tee tsan.log
+
+      - name: Upload TSan log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tsan-failure-log
+          path: tsan.log
+          if-no-files-found: ignore
+
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "### ThreadSanitizer (TSan) — ${{ job.status }}"
+            echo "- Toolchain: \`${PINNED_NIGHTLY}\`"
+            echo "- Command: \`RUSTFLAGS=\"-Z sanitizer=thread\" RUSTDOCFLAGS=\"-Z sanitizer=thread\" cargo +${PINNED_NIGHTLY} test --workspace -Z build-std --target ${TARGET_TRIPLE}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  fuzz:
+    name: Time-Bounded Reliability Fuzzing
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-fuzz-release
+
+      - name: Resolve reproducible fuzz seed and budget
+        id: fuzz_cfg
+        run: |
+          set -euo pipefail
+          SEED="${{ inputs.fuzz_seed }}"
+          if [[ -z "$SEED" ]]; then
+            SEED="$(printf '0x%016x' "$(( $(date -u +%Y%m%d) * 1000003 + ${GITHUB_RUN_NUMBER:-1} ))")"
+          fi
+          BUDGET="${{ inputs.fuzz_seconds }}"
+          if [[ -z "$BUDGET" ]]; then
+            BUDGET="30"
+          fi
+          echo "seed=${SEED}" >> "$GITHUB_OUTPUT"
+          echo "budget=${BUDGET}" >> "$GITHUB_OUTPUT"
+          echo "RUTTL_FUZZ_SEED=${SEED}" > fuzz-seed.txt
+          echo "RUTTL_FUZZ_SECONDS=${BUDGET}" >> fuzz-seed.txt
+          echo "Using RUTTL_FUZZ_SEED=${SEED} and RUTTL_FUZZ_SECONDS=${BUDGET}"
+
+      - name: Run baseline reliability_fuzz suite in release mode
+        run: |
+          set -euo pipefail
+          cargo test --release --test reliability_fuzz 2>&1 | tee fuzz-baseline.log
+
+      - name: Run time-bounded parser & runtime fuzz targets
+        env:
+          RUTTL_FUZZ_SEED: ${{ steps.fuzz_cfg.outputs.seed }}
+          RUTTL_FUZZ_SECONDS: ${{ steps.fuzz_cfg.outputs.budget }}
+        run: |
+          set -euo pipefail
+          cargo test --release --test reliability_fuzz -- --ignored --nocapture 2>&1 | tee fuzz-nightly.log
+
+      - name: Upload fuzz failure logs and seed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-fuzz-failure-artifacts
+          path: |
+            fuzz-seed.txt
+            fuzz-baseline.log
+            fuzz-nightly.log
+          if-no-files-found: ignore
+
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "### Time-Bounded Reliability Fuzzing — ${{ job.status }}"
+            echo "- Seed: \`${{ steps.fuzz_cfg.outputs.seed }}\`"
+            echo "- Budget per target: \`${{ steps.fuzz_cfg.outputs.budget }}s\`"
+            echo "- Reproduce locally: \`RUTTL_FUZZ_SEED=${{ steps.fuzz_cfg.outputs.seed }} RUTTL_FUZZ_SECONDS=${{ steps.fuzz_cfg.outputs.budget }} cargo test --release --test reliability_fuzz -- --ignored --nocapture\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -5,7 +5,7 @@ use ruttl_frontend::ast::{BinOp, ContractKind, Expr, ExprKind, TypeRef, UnaryOp}
 use ruttl_frontend::diagnostics::Span;
 use ruttl_mir::{LoopBound, MirFunction, MirProgram, MirStmt, Operand, Rvalue};
 
-use crate::domain::{expr_mentions_ident, ConstraintEnv, Interval};
+use crate::domain::{expr_mentions_ident, int_lit_value, ConstraintEnv, IntType, Interval};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerificationKind {
@@ -59,6 +59,9 @@ impl VerificationReport {
 struct CalleeContract<'a> {
     params: Vec<&'a str>,
     requires: Vec<&'a Expr>,
+    is_total: bool,
+    ret_int_ty: Option<IntType>,
+    ret_is_float: bool,
 }
 
 /// Statically verifies contracts, totality, and MIR optimization soundness.
@@ -77,13 +80,34 @@ pub fn verify_program(program: &MirProgram) -> VerificationReport {
                     _ => None,
                 })
                 .collect();
-            (f.name.as_str(), CalleeContract { params, requires })
+            let is_total = f
+                .contracts
+                .iter()
+                .any(|c| matches!(c.kind, ContractKind::Total));
+            let ret_int_ty = IntType::from_type_ref(&f.ret_ty);
+            let ret_is_float = is_float_type(&f.ret_ty);
+            (
+                f.name.as_str(),
+                CalleeContract {
+                    params,
+                    requires,
+                    is_total,
+                    ret_int_ty,
+                    ret_is_float,
+                },
+            )
         })
         .collect();
+    let mut call_graph: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for f in &program.functions {
+        let mut edges = HashSet::new();
+        collect_callees_in_stmts(&f.body, &mut edges);
+        call_graph.insert(f.name.as_str(), edges);
+    }
     let functions = program
         .functions
         .iter()
-        .map(|func| verify_function(func, &callees))
+        .map(|func| verify_function(func, &callees, &call_graph))
         .collect();
     VerificationReport {
         functions,
@@ -94,19 +118,29 @@ pub fn verify_program(program: &MirProgram) -> VerificationReport {
 fn verify_function(
     func: &MirFunction,
     callees: &HashMap<&str, CalleeContract<'_>>,
+    call_graph: &HashMap<&str, HashSet<&str>>,
 ) -> FunctionVerification {
     let mut env = ConstraintEnv::default();
     let mut errors = Vec::new();
     let mut is_total = false;
     let mut ensures_exprs = Vec::new();
+    let mut float_vars = HashSet::new();
+    let mut float_slices = HashSet::new();
 
     let param_names: HashSet<String> = func.params.iter().map(|p| p.name.clone()).collect();
 
-    // Seed unsigned integer parameter domains (`usize`, `u8`, `u32`, `u64` >= 0).
+    // Seed integer parameter types/bounds, slice element types, and float variables.
     for param in &func.params {
-        if let TypeRef::Named(ty) = &param.ty {
-            if matches!(ty.as_str(), "usize" | "u8" | "u16" | "u32" | "u64" | "u128") {
-                env.set_interval(param.name.clone(), Interval::at_least(0));
+        if let Some(int_ty) = IntType::from_type_ref(&param.ty) {
+            env.set_var_type(param.name.clone(), int_ty);
+            env.set_interval(param.name.clone(), int_ty.bounds());
+        } else if is_float_type(&param.ty) {
+            float_vars.insert(param.name.clone());
+        } else if let TypeRef::Slice { elem, .. } = &param.ty {
+            if let Some(elem_int_ty) = IntType::from_type_ref(elem) {
+                env.set_slice_elem_type(param.name.clone(), elem_int_ty);
+            } else if is_float_type(elem) {
+                float_slices.insert(param.name.clone());
             }
         }
     }
@@ -128,10 +162,16 @@ fn verify_function(
         }
     }
 
+    if is_total {
+        check_totality_recursion(&func.name, call_graph, &mut errors);
+    }
+
     let mut ctx = VerifyCtx {
         func_name: &func.name,
         is_total,
         callees,
+        float_vars,
+        float_slices,
         verified_unchecked_accesses: 0,
         checked_accesses: 0,
         return_intervals: Vec::new(),
@@ -176,6 +216,8 @@ struct VerifyCtx<'a> {
     func_name: &'a str,
     is_total: bool,
     callees: &'a HashMap<&'a str, CalleeContract<'a>>,
+    float_vars: HashSet<String>,
+    float_slices: HashSet<String>,
     verified_unchecked_accesses: usize,
     checked_accesses: usize,
     return_intervals: Vec<Interval>,
@@ -200,11 +242,27 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
                             "unsound elimination of bounds_check #{id}: cannot prove 0 <= {index} < {slice}.len()"
                         ),
                     });
+                } else if ctx.is_total && !*eliminated {
+                    ctx.errors.push(VerificationError {
+                        function: ctx.func_name.to_string(),
+                        kind: VerificationKind::Totality,
+                        message: format!(
+                            "uneliminated bounds_check #{id} on `{slice}[{index}]` may panic in #[total] function"
+                        ),
+                    });
                 }
             }
-            MirStmt::Let { name, rvalue, .. } => {
-                verify_rvalue_bounds(rvalue, env, ctx);
-                let iv = eval_rvalue_interval(rvalue, env);
+            MirStmt::Let {
+                name, ty, rvalue, ..
+            } => {
+                let target_ty = ty
+                    .as_ref()
+                    .and_then(IntType::from_type_ref)
+                    .or_else(|| infer_rvalue_int_type(rvalue, env, ctx));
+                let is_float =
+                    ty.as_ref().is_some_and(is_float_type) || is_float_rvalue(rvalue, ctx);
+                verify_rvalue_bounds(rvalue, target_ty, is_float, env, ctx);
+                let iv = eval_rvalue_interval(rvalue, target_ty, env);
                 let slice_alias = match rvalue {
                     Rvalue::SliceLen(slice) => Some(slice.clone()),
                     _ => None,
@@ -212,6 +270,14 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
                 let bool_expr =
                     rvalue_to_bool_expr(rvalue, env).filter(|e| !expr_mentions_ident(e, name));
                 env.invalidate_var(name);
+                if is_float {
+                    ctx.float_vars.insert(name.clone());
+                } else {
+                    ctx.float_vars.remove(name);
+                }
+                if let Some(int_ty) = target_ty {
+                    env.set_var_type(name.clone(), int_ty);
+                }
                 env.set_interval(name.clone(), iv);
                 if let Some(slice) = slice_alias {
                     env.set_slice_len_var(name.clone(), slice);
@@ -221,8 +287,12 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
                 }
             }
             MirStmt::Assign { dst, rvalue } => {
-                verify_rvalue_bounds(rvalue, env, ctx);
-                let iv = eval_rvalue_interval(rvalue, env);
+                let target_ty = env
+                    .get_var_type(dst)
+                    .or_else(|| infer_rvalue_int_type(rvalue, env, ctx));
+                let is_float = ctx.float_vars.contains(dst) || is_float_rvalue(rvalue, ctx);
+                verify_rvalue_bounds(rvalue, target_ty, is_float, env, ctx);
+                let iv = eval_rvalue_interval(rvalue, target_ty, env);
                 let slice_alias = match rvalue {
                     Rvalue::SliceLen(slice) => Some(slice.clone()),
                     _ => None,
@@ -230,6 +300,12 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
                 let bool_expr =
                     rvalue_to_bool_expr(rvalue, env).filter(|e| !expr_mentions_ident(e, dst));
                 env.invalidate_var(dst);
+                if is_float {
+                    ctx.float_vars.insert(dst.clone());
+                }
+                if let Some(int_ty) = target_ty {
+                    env.set_var_type(dst.clone(), int_ty);
+                }
                 env.set_interval(dst.clone(), iv);
                 if let Some(slice) = slice_alias {
                     env.set_slice_len_var(dst.clone(), slice);
@@ -246,6 +322,15 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
             } => {
                 if *checked {
                     ctx.checked_accesses += 1;
+                    if ctx.is_total {
+                        ctx.errors.push(VerificationError {
+                            function: ctx.func_name.to_string(),
+                            kind: VerificationKind::Totality,
+                            message: format!(
+                                "checked write to `{slice}[{index}]` may panic in #[total] function"
+                            ),
+                        });
+                    }
                 } else if is_operand_in_bounds(index, slice, env) {
                     ctx.verified_unchecked_accesses += 1;
                 } else {
@@ -268,7 +353,8 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
             } => {
                 let mut inner_env = env.clone();
                 if matches!(start, Operand::ConstInt(0)) && !*inclusive {
-                    inner_env.set_interval(var.clone(), Interval::at_least(0));
+                    inner_env.set_var_type(var.clone(), IntType::Usize);
+                    inner_env.set_interval(var.clone(), IntType::Usize.bounds());
                     if let LoopBound::SliceLen(slice_name) = end {
                         inner_env.assert_var_lt_slice_len(var, slice_name);
                     }
@@ -297,7 +383,9 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
                 for v in &mutated {
                     inner_env.invalidate_var(v);
                 }
-                verify_rvalue_bounds(cond, &inner_env, ctx);
+                let cond_ty = infer_rvalue_int_type(cond, &inner_env, ctx);
+                let cond_float = is_float_rvalue(cond, ctx);
+                verify_rvalue_bounds(cond, cond_ty, cond_float, &inner_env, ctx);
                 verify_stmts(body, &mut inner_env, ctx);
                 *env = env.join(&inner_env);
             }
@@ -306,7 +394,9 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
                 then_body,
                 else_body,
             } => {
-                verify_rvalue_bounds(cond, env, ctx);
+                let cond_ty = infer_rvalue_int_type(cond, env, ctx);
+                let cond_float = is_float_rvalue(cond, ctx);
+                verify_rvalue_bounds(cond, cond_ty, cond_float, env, ctx);
                 let cond_expr = rvalue_to_bool_expr(cond, env);
                 let mut then_env = env.clone();
                 if let Some(expr) = &cond_expr {
@@ -336,7 +426,13 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
     }
 }
 
-fn verify_rvalue_bounds(rv: &Rvalue, env: &ConstraintEnv, ctx: &mut VerifyCtx<'_>) {
+fn verify_rvalue_bounds(
+    rv: &Rvalue,
+    target_ty: Option<IntType>,
+    is_float: bool,
+    env: &ConstraintEnv,
+    ctx: &mut VerifyCtx<'_>,
+) {
     match rv {
         Rvalue::IndexRead {
             slice,
@@ -345,6 +441,15 @@ fn verify_rvalue_bounds(rv: &Rvalue, env: &ConstraintEnv, ctx: &mut VerifyCtx<'_
         } => {
             if *checked {
                 ctx.checked_accesses += 1;
+                if ctx.is_total {
+                    ctx.errors.push(VerificationError {
+                        function: ctx.func_name.to_string(),
+                        kind: VerificationKind::Totality,
+                        message: format!(
+                            "checked read from `{slice}[{index}]` may panic in #[total] function"
+                        ),
+                    });
+                }
             } else if is_operand_in_bounds(index, slice, env) {
                 ctx.verified_unchecked_accesses += 1;
             } else {
@@ -359,6 +464,16 @@ fn verify_rvalue_bounds(rv: &Rvalue, env: &ConstraintEnv, ctx: &mut VerifyCtx<'_
         }
         Rvalue::Call { callee, args } => {
             if let Some(sig) = ctx.callees.get(callee.as_str()) {
+                if ctx.is_total && !sig.is_total {
+                    ctx.errors.push(VerificationError {
+                        function: ctx.func_name.to_string(),
+                        kind: VerificationKind::Totality,
+                        message: format!(
+                            "#[total] function `{}` cannot call non-total function `{callee}`",
+                            ctx.func_name
+                        ),
+                    });
+                }
                 if args.len() != sig.params.len() {
                     ctx.errors.push(VerificationError {
                         function: ctx.func_name.to_string(),
@@ -386,9 +501,233 @@ fn verify_rvalue_bounds(rv: &Rvalue, env: &ConstraintEnv, ctx: &mut VerifyCtx<'_
                         });
                     }
                 }
+            } else if ctx.is_total {
+                ctx.errors.push(VerificationError {
+                    function: ctx.func_name.to_string(),
+                    kind: VerificationKind::Totality,
+                    message: format!(
+                        "#[total] function `{}` cannot call unverified external function `{callee}`",
+                        ctx.func_name
+                    ),
+                });
+            }
+        }
+        Rvalue::Binary { op, lhs, rhs } if ctx.is_total && !is_float => match op {
+            BinOp::Div | BinOp::Rem => {
+                if !is_operand_non_zero(rhs, env) {
+                    ctx.errors.push(VerificationError {
+                        function: ctx.func_name.to_string(),
+                        kind: VerificationKind::Totality,
+                        message: format!(
+                            "division/remainder by potentially zero divisor `{rhs}` is not permitted in #[total] function"
+                        ),
+                    });
+                }
+                let may_div_overflow = match target_ty {
+                    Some(t) if t.is_signed() => {
+                        let l = eval_operand_interval(lhs, env);
+                        let r = eval_operand_interval(rhs, env);
+                        t.bounds().lo.is_some_and(|min| l.contains_value(min))
+                            && r.contains_value(-1)
+                    }
+                    None => true,
+                    Some(_) => false,
+                };
+                if may_div_overflow {
+                    ctx.errors.push(VerificationError {
+                        function: ctx.func_name.to_string(),
+                        kind: VerificationKind::Totality,
+                        message: format!(
+                            "signed division/remainder `{lhs} {} {rhs}` may overflow MIN / -1 in #[total] function",
+                            op.as_str()
+                        ),
+                    });
+                }
+            }
+            BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                let l = eval_operand_interval(lhs, env);
+                let r = eval_operand_interval(rhs, env);
+                let (_, may_overflow) = match op {
+                    BinOp::Add => l.checked_add_for_type(r, target_ty),
+                    BinOp::Sub => l.checked_sub_for_type(r, target_ty),
+                    BinOp::Mul => l.checked_mul_for_type(r, target_ty),
+                    _ => unreachable!(),
+                };
+                if may_overflow {
+                    ctx.errors.push(VerificationError {
+                        function: ctx.func_name.to_string(),
+                        kind: VerificationKind::Totality,
+                        message: format!(
+                            "unguarded integer overflow in `{lhs} {} {rhs}` is not permitted in #[total] function",
+                            op.as_str()
+                        ),
+                    });
+                }
+            }
+            _ => {}
+        },
+        Rvalue::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } if ctx.is_total && !is_float => {
+            let iv = eval_operand_interval(operand, env);
+            let (_, may_overflow) = iv.checked_neg_for_type(target_ty);
+            if may_overflow {
+                ctx.errors.push(VerificationError {
+                    function: ctx.func_name.to_string(),
+                    kind: VerificationKind::Totality,
+                    message: format!(
+                        "unguarded integer negation overflow in `-{operand}` is not permitted in #[total] function"
+                    ),
+                });
             }
         }
         _ => {}
+    }
+}
+
+fn collect_callees_in_stmts<'a>(stmts: &'a [MirStmt], out: &mut HashSet<&'a str>) {
+    for stmt in stmts {
+        match stmt {
+            MirStmt::Let { rvalue, .. } | MirStmt::Assign { rvalue, .. } => {
+                if let Rvalue::Call { callee, .. } = rvalue {
+                    out.insert(callee.as_str());
+                }
+            }
+            MirStmt::ForLoop { body, .. } => {
+                collect_callees_in_stmts(body, out);
+            }
+            MirStmt::WhileLoop { cond, body } => {
+                if let Rvalue::Call { callee, .. } = cond {
+                    out.insert(callee.as_str());
+                }
+                collect_callees_in_stmts(body, out);
+            }
+            MirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                if let Rvalue::Call { callee, .. } = cond {
+                    out.insert(callee.as_str());
+                }
+                collect_callees_in_stmts(then_body, out);
+                collect_callees_in_stmts(else_body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_totality_recursion(
+    func_name: &str,
+    call_graph: &HashMap<&str, HashSet<&str>>,
+    errors: &mut Vec<VerificationError>,
+) {
+    let Some(direct) = call_graph.get(func_name) else {
+        return;
+    };
+    if direct.contains(func_name) {
+        errors.push(VerificationError {
+            function: func_name.to_string(),
+            kind: VerificationKind::Totality,
+            message: format!(
+                "direct recursion in #[total] function `{func_name}` is not permitted"
+            ),
+        });
+        return;
+    }
+
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&str> = direct.iter().copied().collect();
+    while let Some(node) = stack.pop() {
+        if node == func_name {
+            errors.push(VerificationError {
+                function: func_name.to_string(),
+                kind: VerificationKind::Totality,
+                message: format!(
+                    "mutual recursion involving #[total] function `{func_name}` is not permitted"
+                ),
+            });
+            return;
+        }
+        if visited.insert(node) {
+            if let Some(nexts) = call_graph.get(node) {
+                for &next in nexts {
+                    stack.push(next);
+                }
+            }
+        }
+    }
+}
+
+fn is_float_type(ty: &TypeRef) -> bool {
+    matches!(ty, TypeRef::Named(name) if matches!(name.as_str(), "f32" | "f64"))
+}
+
+fn is_float_operand(op: &Operand, ctx: &VerifyCtx<'_>) -> bool {
+    match op {
+        Operand::ConstFloat(_) => true,
+        Operand::Var(name) => ctx.float_vars.contains(name),
+        _ => false,
+    }
+}
+
+fn is_float_rvalue(rv: &Rvalue, ctx: &VerifyCtx<'_>) -> bool {
+    match rv {
+        Rvalue::Use(op) | Rvalue::Unary { operand: op, .. } => is_float_operand(op, ctx),
+        Rvalue::Binary { lhs, rhs, .. } => is_float_operand(lhs, ctx) || is_float_operand(rhs, ctx),
+        Rvalue::IndexRead { slice, .. } => ctx.float_slices.contains(slice),
+        Rvalue::Cast { ty, .. } => is_float_type(ty),
+        Rvalue::Call { callee, .. } => ctx
+            .callees
+            .get(callee.as_str())
+            .is_some_and(|sig| sig.ret_is_float),
+        Rvalue::SliceLen(_) => false,
+    }
+}
+
+fn infer_operand_int_type(op: &Operand, env: &ConstraintEnv) -> Option<IntType> {
+    match op {
+        Operand::Var(v) => env.get_var_type(v),
+        _ => None,
+    }
+}
+
+fn infer_rvalue_int_type(rv: &Rvalue, env: &ConstraintEnv, ctx: &VerifyCtx<'_>) -> Option<IntType> {
+    match rv {
+        Rvalue::Use(op) => infer_operand_int_type(op, env),
+        Rvalue::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => infer_operand_int_type(operand, env)
+            .or_else(|| matches!(operand, Operand::ConstInt(_)).then_some(IntType::I64)),
+        Rvalue::Binary {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::BitXor,
+            lhs,
+            rhs,
+        } => infer_operand_int_type(lhs, env)
+            .or_else(|| infer_operand_int_type(rhs, env))
+            .or_else(|| {
+                (matches!(lhs, Operand::ConstInt(_)) && matches!(rhs, Operand::ConstInt(_)))
+                    .then_some(IntType::I64)
+            }),
+        Rvalue::IndexRead { slice, .. } => env.get_slice_elem_type(slice),
+        Rvalue::SliceLen(_) => Some(IntType::Usize),
+        Rvalue::Cast { ty, .. } => IntType::from_type_ref(ty),
+        Rvalue::Call { callee, .. } => ctx
+            .callees
+            .get(callee.as_str())
+            .and_then(|sig| sig.ret_int_ty),
+        _ => None,
+    }
+}
+
+fn is_operand_non_zero(op: &Operand, env: &ConstraintEnv) -> bool {
+    match op {
+        Operand::ConstInt(k) => *k != 0,
+        Operand::Var(v) => env.is_var_non_zero(v),
+        _ => false,
     }
 }
 
@@ -591,23 +930,23 @@ fn is_operand_in_bounds(index: &Operand, slice: &str, env: &ConstraintEnv) -> bo
 
 fn eval_operand_interval(op: &Operand, env: &ConstraintEnv) -> Interval {
     match op {
-        Operand::ConstInt(k) => Interval::exact(*k),
+        Operand::ConstInt(k) => Interval::exact(*k as i128),
         Operand::Var(v) => env.get_interval(v),
         _ => Interval::TOP,
     }
 }
 
-fn eval_rvalue_interval(rv: &Rvalue, env: &ConstraintEnv) -> Interval {
+fn eval_rvalue_interval(rv: &Rvalue, target_ty: Option<IntType>, env: &ConstraintEnv) -> Interval {
     match rv {
         Rvalue::Use(op) => eval_operand_interval(op, env),
         Rvalue::Binary { op, lhs, rhs } => {
             let l = eval_operand_interval(lhs, env);
             let r = eval_operand_interval(rhs, env);
             match op {
-                BinOp::Add => l.interval_add(r),
-                BinOp::Sub => l.interval_sub(r),
-                BinOp::Mul => l.interval_mul(r),
-                _ => Interval::TOP,
+                BinOp::Add => l.interval_add(r, target_ty),
+                BinOp::Sub => l.interval_sub(r, target_ty),
+                BinOp::Mul => l.interval_mul(r, target_ty),
+                _ => target_ty.map_or(Interval::TOP, IntType::bounds),
             }
         }
         Rvalue::Unary {
@@ -615,13 +954,21 @@ fn eval_rvalue_interval(rv: &Rvalue, env: &ConstraintEnv) -> Interval {
             operand,
         } => {
             let iv = eval_operand_interval(operand, env);
-            Interval {
-                lo: iv.hi.and_then(i64::checked_neg),
-                hi: iv.lo.and_then(i64::checked_neg),
+            iv.interval_neg(target_ty)
+        }
+        Rvalue::SliceLen(slice) => Interval {
+            lo: Some(env.min_len(slice)),
+            hi: IntType::Usize.bounds().hi,
+        },
+        Rvalue::Cast { operand, ty } => {
+            let iv = eval_operand_interval(operand, env);
+            match IntType::from_type_ref(ty) {
+                Some(int_ty) if int_ty.contains_interval(iv) => iv,
+                Some(int_ty) => int_ty.bounds(),
+                None => Interval::TOP,
             }
         }
-        Rvalue::SliceLen(_) => Interval::at_least(0),
-        _ => Interval::TOP,
+        _ => target_ty.map_or(Interval::TOP, IntType::bounds),
     }
 }
 
@@ -656,15 +1003,22 @@ fn collect_mutated_vars(stmts: &[MirStmt], out: &mut HashSet<String>) {
 
 fn check_postcondition(post: &Expr, ret_iv: Interval) -> Result<(), String> {
     if let ExprKind::Binary { op, lhs, rhs } = &post.kind {
-        if let (ExprKind::Ident(name), ExprKind::IntLit(k)) = (&lhs.kind, &rhs.kind) {
+        if let (ExprKind::Ident(name), Some(k)) = (&lhs.kind, int_lit_value(rhs)) {
             if name == "result" {
                 let ok = match op {
-                    BinOp::Ge => ret_iv.is_ge_const(*k),
-                    BinOp::Gt => ret_iv.is_gt_const(*k),
-                    BinOp::Le => ret_iv.is_le_const(*k),
-                    BinOp::Lt => ret_iv.is_lt_const(*k),
-                    BinOp::Eq => ret_iv.is_eq_const(*k),
-                    _ => true,
+                    BinOp::Ge => ret_iv.is_ge_const(k),
+                    BinOp::Gt => ret_iv.is_gt_const(k),
+                    BinOp::Le => ret_iv.is_le_const(k),
+                    BinOp::Lt => ret_iv.is_lt_const(k),
+                    BinOp::Eq => ret_iv.is_eq_const(k),
+                    BinOp::Ne => ret_iv.is_ne_const(k),
+                    _ => {
+                        return Err(format!(
+                            "unsupported postcondition operator `{}` in `{}`",
+                            op.as_str(),
+                            format_expr(post)
+                        ));
+                    }
                 };
                 if !ok {
                     return Err(format!(
@@ -674,10 +1028,14 @@ fn check_postcondition(post: &Expr, ret_iv: Interval) -> Result<(), String> {
                         ret_iv.hi
                     ));
                 }
+                return Ok(());
             }
         }
     }
-    Ok(())
+    Err(format!(
+        "unsupported postcondition `{}`: verifier only proves `result <cmp> <int_const>`",
+        format_expr(post)
+    ))
 }
 
 fn check_contract_idents(

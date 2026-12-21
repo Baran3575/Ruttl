@@ -122,22 +122,30 @@ fn simplify_stmts(stmts: &mut [MirStmt], stats: &mut OptStats) {
 fn simplify_rvalue(rv: &mut Rvalue, stats: &mut OptStats) {
     let replacement = match rv {
         Rvalue::Binary { op, lhs, rhs } => match (op, lhs, rhs) {
-            // Constant folding on integers
+            // Constant folding on integers (checked to preserve overflow / MIN / -1 semantics)
             (BinOp::Add, Operand::ConstInt(a), Operand::ConstInt(b)) => {
-                stats.constants_folded += 1;
-                Some(Rvalue::Use(Operand::ConstInt(a.wrapping_add(*b))))
+                a.checked_add(*b).map(|v| {
+                    stats.constants_folded += 1;
+                    Rvalue::Use(Operand::ConstInt(v))
+                })
             }
             (BinOp::Sub, Operand::ConstInt(a), Operand::ConstInt(b)) => {
-                stats.constants_folded += 1;
-                Some(Rvalue::Use(Operand::ConstInt(a.wrapping_sub(*b))))
+                a.checked_sub(*b).map(|v| {
+                    stats.constants_folded += 1;
+                    Rvalue::Use(Operand::ConstInt(v))
+                })
             }
             (BinOp::Mul, Operand::ConstInt(a), Operand::ConstInt(b)) => {
-                stats.constants_folded += 1;
-                Some(Rvalue::Use(Operand::ConstInt(a.wrapping_mul(*b))))
+                a.checked_mul(*b).map(|v| {
+                    stats.constants_folded += 1;
+                    Rvalue::Use(Operand::ConstInt(v))
+                })
             }
-            (BinOp::Div, Operand::ConstInt(a), Operand::ConstInt(b)) if *b != 0 => {
-                stats.constants_folded += 1;
-                Some(Rvalue::Use(Operand::ConstInt(a.wrapping_div(*b))))
+            (BinOp::Div, Operand::ConstInt(a), Operand::ConstInt(b)) => {
+                a.checked_div(*b).map(|v| {
+                    stats.constants_folded += 1;
+                    Rvalue::Use(Operand::ConstInt(v))
+                })
             }
             // Algebraic identities
             (BinOp::Add, x, Operand::ConstInt(0)) | (BinOp::Add, Operand::ConstInt(0), x) => {

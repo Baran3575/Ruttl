@@ -826,7 +826,6 @@ static SHARED_COMPAT_CORPUS: [DifferentialCase; 15] = [
         name: "dot_product_i64",
         ruttl_kernel: r#"
             #[requires(a.len() == b.len())]
-            #[total]
             pub fn dot_i64(a: &[i64], b: &[i64]) -> i64 {
                 let mut acc: i64 = 0;
                 for i in 0..a.len() {
@@ -848,7 +847,6 @@ static SHARED_COMPAT_CORPUS: [DifferentialCase; 15] = [
         name: "scale_copy_i64",
         ruttl_kernel: r#"
             #[requires(input.len() == output.len())]
-            #[total]
             pub fn scale_copy(input: &[i64], output: &mut [i64], factor: i64) {
                 for i in 0..input.len() {
                     output[i] = input[i] * factor;
@@ -870,7 +868,6 @@ static SHARED_COMPAT_CORPUS: [DifferentialCase; 15] = [
         name: "three_slice_linear_combination_i64",
         ruttl_kernel: r#"
             #[requires(a.len() == b.len() && b.len() == out.len())]
-            #[total]
             pub fn fused_add_mul(a: &[i64], b: &[i64], out: &mut [i64], scale: i64) {
                 for i in 0..a.len() {
                     out[i] = a[i] * scale + b[i];
@@ -892,7 +889,6 @@ static SHARED_COMPAT_CORPUS: [DifferentialCase; 15] = [
     DifferentialCase {
         name: "branching_and_algebraic_simplification_i64",
         ruttl_kernel: r#"
-            #[total]
             pub fn poly(x: i64) -> i64 {
                 let zero_term: i64 = x * 0;
                 let id_term: i64 = x * 1 + 0;
@@ -916,7 +912,6 @@ static SHARED_COMPAT_CORPUS: [DifferentialCase; 15] = [
     DifferentialCase {
         name: "algebraic_identities_i64",
         ruttl_kernel: r#"
-            #[total]
             pub fn compute(x: i64, y: i64) -> i64 {
                 let a: i64 = x + 0;
                 let b: i64 = y * 1;
@@ -1051,7 +1046,6 @@ static SHARED_COMPAT_CORPUS: [DifferentialCase; 15] = [
         ruttl_kernel: r#"
             #[inline]
             #[requires(a.len() == b.len())]
-            #[total]
             pub fn weighted_sum(a: &[i64], b: &[i64]) -> i64 {
                 let mut acc: i64 = 0;
                 for i in 0..a.len() {

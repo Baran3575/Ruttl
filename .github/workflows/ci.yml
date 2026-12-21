@@ -7,6 +7,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  PINNED_NIGHTLY: nightly-2026-12-01
 
 jobs:
   check-test-bench:
@@ -20,6 +21,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: check-test-bench
 
       - name: Check upstream Rust compatibility
         run: ./scripts/sync-upstream.sh --check
@@ -41,3 +47,45 @@ jobs:
 
       - name: Run benchmark smoke check
         run: cargo run --release -p ruttl-cli -- bench --iterations 50 --json
+
+  release-tests:
+    name: Release-Mode Workspace Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-tests
+
+      - name: Run release-mode workspace test suite
+        run: cargo test --workspace --release
+
+  miri:
+    name: Miri UB Check (ruttl-runtime)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned nightly Rust toolchain with Miri
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.PINNED_NIGHTLY }}
+          components: miri, rust-src
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: miri-${{ env.PINNED_NIGHTLY }}
+
+      - name: Setup Miri sysroot
+        run: cargo miri setup
+
+      - name: Run Miri on ruttl-runtime
+        run: cargo miri test -p ruttl-runtime
