@@ -173,11 +173,13 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
             MirStmt::Let { name, rvalue, .. } => {
                 verify_rvalue_bounds(rvalue, env, ctx);
                 let iv = eval_rvalue_interval(rvalue, env);
+                env.invalidate_var(name);
                 env.set_interval(name.clone(), iv);
             }
             MirStmt::Assign { dst, rvalue } => {
                 verify_rvalue_bounds(rvalue, env, ctx);
                 let iv = eval_rvalue_interval(rvalue, env);
+                env.invalidate_var(dst);
                 env.set_interval(dst.clone(), iv);
             }
             MirStmt::IndexWrite {
@@ -215,20 +217,16 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
                         inner_env.assert_var_lt_slice_len(var, slice_name);
                     }
                 }
-                // Widen variables mutated inside the loop to TOP for soundness unless proven monotonic.
+                // Invalidate relational bounds and widen intervals for variables mutated inside the loop.
                 let mut mutated = HashSet::new();
                 collect_mutated_vars(body, &mut mutated);
                 for v in &mutated {
-                    inner_env.set_interval(v.clone(), Interval::TOP);
+                    inner_env.invalidate_var(v);
                 }
                 verify_stmts(body, &mut inner_env, ctx);
-                for v in &mutated {
-                    // Join pre-loop and post-loop intervals conservatively.
-                    let joined = env.get_interval(v).join(inner_env.get_interval(v));
-                    env.set_interval(v.clone(), joined);
-                }
+                *env = env.join(&inner_env);
             }
-            MirStmt::WhileLoop { body, .. } => {
+            MirStmt::WhileLoop { cond, body } => {
                 if ctx.is_total {
                     ctx.errors.push(VerificationError {
                         function: ctx.func_name.to_string(),
@@ -238,17 +236,26 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
                     });
                 }
                 let mut inner_env = env.clone();
+                let mut mutated = HashSet::new();
+                collect_mutated_vars(body, &mut mutated);
+                for v in &mutated {
+                    inner_env.invalidate_var(v);
+                }
+                verify_rvalue_bounds(cond, &inner_env, ctx);
                 verify_stmts(body, &mut inner_env, ctx);
+                *env = env.join(&inner_env);
             }
             MirStmt::If {
+                cond,
                 then_body,
                 else_body,
-                ..
             } => {
+                verify_rvalue_bounds(cond, env, ctx);
                 let mut then_env = env.clone();
                 verify_stmts(then_body, &mut then_env, ctx);
                 let mut else_env = env.clone();
                 verify_stmts(else_body, &mut else_env, ctx);
+                *env = then_env.join(&else_env);
             }
             MirStmt::Return(Some(op)) => {
                 ctx.return_intervals.push(eval_operand_interval(op, env));
@@ -329,7 +336,14 @@ fn collect_mutated_vars(stmts: &[MirStmt], out: &mut HashSet<String>) {
             MirStmt::Assign { dst, .. } => {
                 out.insert(dst.clone());
             }
-            MirStmt::ForLoop { body, .. } | MirStmt::WhileLoop { body, .. } => {
+            MirStmt::Let { name, .. } => {
+                out.insert(name.clone());
+            }
+            MirStmt::ForLoop { var, body, .. } => {
+                out.insert(var.clone());
+                collect_mutated_vars(body, out);
+            }
+            MirStmt::WhileLoop { body, .. } => {
                 collect_mutated_vars(body, out);
             }
             MirStmt::If {
