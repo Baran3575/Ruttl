@@ -54,24 +54,51 @@ pub enum TypeRef {
 
 impl TypeRef {
     pub fn to_rust_string(&self) -> String {
-        match self {
-            TypeRef::Named(name) => name.clone(),
-            TypeRef::Slice {
-                mutable: true,
-                elem,
-            } => {
-                format!("&mut [{}]", elem.to_rust_string())
-            }
-            TypeRef::Slice {
-                mutable: false,
-                elem,
-            } => format!("&[{}]", elem.to_rust_string()),
-            TypeRef::Unit => "()".to_string(),
+        let mut slices = Vec::new();
+        let mut current = self;
+        while let TypeRef::Slice { mutable, elem } = current {
+            slices.push(*mutable);
+            current = elem;
         }
+        let base = match current {
+            TypeRef::Named(name) => name.as_str(),
+            TypeRef::Unit => "()",
+            TypeRef::Slice { .. } => unreachable!(),
+        };
+        let mut out = String::with_capacity(base.len() + slices.len() * 6);
+        for &mutable in &slices {
+            if mutable {
+                out.push_str("&mut [");
+            } else {
+                out.push_str("&[");
+            }
+        }
+        out.push_str(base);
+        for _ in 0..slices.len() {
+            out.push(']');
+        }
+        out
     }
 
     pub fn is_slice(&self) -> bool {
         matches!(self, TypeRef::Slice { .. })
+    }
+}
+
+impl Drop for TypeRef {
+    fn drop(&mut self) {
+        let mut current = match self {
+            TypeRef::Slice { elem, .. } => Some(std::mem::replace(elem.as_mut(), TypeRef::Unit)),
+            _ => None,
+        };
+        while let Some(mut node) = current {
+            current = match &mut node {
+                TypeRef::Slice { elem, .. } => {
+                    Some(std::mem::replace(elem.as_mut(), TypeRef::Unit))
+                }
+                _ => None,
+            };
+        }
     }
 }
 
