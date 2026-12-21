@@ -24,8 +24,120 @@ mod tests {
 
         arena.reset();
         assert_eq!(arena.stats().bytes_allocated, 0);
+        assert_eq!(arena.stats().alloc_count, 0);
         let b = arena.alloc_slice_copy(&[1i32, 2, 3, 4]);
         assert_eq!(b, &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn bump_arena_handles_zero_sized_and_zero_length_slices() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[repr(align(64))]
+        struct AlignedZst;
+
+        let mut arena = BumpArena::with_page_size(64);
+        let empty_u64 = arena.alloc_slice_fill(0, 7u64);
+        assert!(empty_u64.is_empty());
+        let empty_copy = arena.alloc_slice_copy::<u32>(&[]);
+        assert!(empty_copy.is_empty());
+
+        let zst_unit = arena.alloc_slice_fill(16, ());
+        assert_eq!(zst_unit.len(), 16);
+
+        let zst_copy = arena.alloc_slice_copy(&[AlignedZst; 8]);
+        assert_eq!(zst_copy.len(), 8);
+        assert_eq!(zst_copy.as_ptr() as usize % 64, 0);
+
+        let stats = arena.stats();
+        assert_eq!(stats.pages_allocated, 1);
+        assert_eq!(stats.bytes_allocated, 0);
+        assert_eq!(stats.alloc_count, 0);
+    }
+
+    #[test]
+    fn bump_arena_handles_small_and_overaligned_types() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[repr(align(32))]
+        struct Align32(u64);
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[repr(align(128))]
+        struct Align128(u64);
+
+        let mut arena = BumpArena::with_page_size(256);
+
+        // Odd byte size must still leave cursor 8-byte aligned for subsequent allocations.
+        let bytes = arena.alloc_slice_copy(&[1u8, 2, 3]);
+        assert_eq!(bytes, &[1, 2, 3]);
+
+        let words = arena.alloc_slice_fill(2, 0xdead_beef_u64);
+        assert_eq!(words.as_ptr() as usize % 8, 0);
+        assert_eq!(words, &[0xdead_beef, 0xdead_beef]);
+
+        let a32 = arena.alloc_slice_fill(3, Align32(11));
+        assert_eq!(a32.as_ptr() as usize % 32, 0);
+        assert_eq!(a32, &[Align32(11); 3]);
+
+        let a128_fast_or_slow = arena.alloc_slice_fill(2, Align128(99));
+        assert_eq!(a128_fast_or_slow.as_ptr() as usize % 128, 0);
+        assert_eq!(a128_fast_or_slow, &[Align128(99); 2]);
+
+        let a128_copy = arena.alloc_slice_copy(&[Align128(1), Align128(2), Align128(3)]);
+        assert_eq!(a128_copy.as_ptr() as usize % 128, 0);
+        assert_eq!(a128_copy, &[Align128(1), Align128(2), Align128(3)]);
+    }
+
+    #[test]
+    fn bump_arena_multi_page_rollover_reset_and_stats() {
+        // Non-multiple of 64 should be rounded up to 128 bytes.
+        let mut arena = BumpArena::with_page_size(100);
+
+        for i in 0..8u64 {
+            let s = arena.alloc_slice_fill(8, i);
+            assert_eq!(s.len(), 8);
+            assert!(s.iter().all(|&v| v == i));
+        }
+
+        let stats_first = arena.stats();
+        assert_eq!(stats_first.alloc_count, 8);
+        assert_eq!(
+            stats_first.bytes_allocated,
+            8 * 8 * std::mem::size_of::<u64>()
+        );
+        assert!(stats_first.pages_allocated >= 4);
+
+        // Reset in O(1) and reuse existing pages without allocating new ones.
+        arena.reset();
+        assert_eq!(arena.stats().bytes_allocated, 0);
+        assert_eq!(arena.stats().alloc_count, 0);
+        assert_eq!(arena.stats().pages_allocated, stats_first.pages_allocated);
+
+        for i in 100..108u64 {
+            let s = arena.alloc_slice_fill(8, i);
+            assert!(s.iter().all(|&v| v == i));
+        }
+        let stats_reused = arena.stats();
+        assert_eq!(stats_reused.pages_allocated, stats_first.pages_allocated);
+        assert_eq!(stats_reused.alloc_count, 8);
+        assert_eq!(stats_reused.bytes_allocated, stats_first.bytes_allocated);
+
+        // Oversized allocation exceeding page_size creates a larger page and is reusable after reset.
+        let big = arena.alloc_slice_fill(128, 7u64);
+        assert_eq!(big.len(), 128);
+        assert!(big.iter().all(|&v| v == 7));
+        let pages_after_big = arena.stats().pages_allocated;
+        assert_eq!(pages_after_big, stats_first.pages_allocated + 1);
+
+        arena.reset();
+        let big_again = arena.alloc_slice_fill(128, 9u64);
+        assert_eq!(big_again.len(), 128);
+        assert!(big_again.iter().all(|&v| v == 9));
+        assert_eq!(arena.stats().pages_allocated, pages_after_big);
+        assert_eq!(arena.stats().alloc_count, 1);
+        assert_eq!(
+            arena.stats().bytes_allocated,
+            128 * std::mem::size_of::<u64>()
+        );
     }
 
     #[test]

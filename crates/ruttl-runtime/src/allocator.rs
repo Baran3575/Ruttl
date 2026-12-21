@@ -3,6 +3,26 @@ use std::ptr::NonNull;
 
 const DEFAULT_PAGE_BYTES: usize = 64 * 1024;
 const CACHE_LINE_ALIGN: usize = 64;
+const MIN_ALLOC_ALIGN: usize = 8;
+
+#[inline(always)]
+fn round_up_to_cache_line(size: usize) -> usize {
+    let mask = CACHE_LINE_ALIGN - 1;
+    size.max(CACHE_LINE_ALIGN)
+        .checked_add(mask)
+        .map(|v| v & !mask)
+        .expect("arena page capacity overflow")
+}
+
+#[inline(always)]
+fn align_padding(addr: usize, align: usize) -> usize {
+    let rem = addr & (align - 1);
+    if rem == 0 {
+        0
+    } else {
+        align - rem
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ArenaStats {
@@ -14,38 +34,33 @@ pub struct ArenaStats {
 struct ArenaPage {
     ptr: NonNull<u8>,
     layout: Layout,
-    offset: usize,
 }
 
 impl ArenaPage {
     fn new(capacity: usize) -> Self {
-        let cap = capacity.max(CACHE_LINE_ALIGN);
+        let cap = round_up_to_cache_line(capacity);
         let layout = Layout::from_size_align(cap, CACHE_LINE_ALIGN)
             .expect("valid cache-line aligned layout");
         // SAFETY: `layout` has non-zero size and power-of-two alignment.
         let raw = unsafe { alloc(layout) };
         let ptr = NonNull::new(raw).expect("arena page allocation failed");
-        Self {
-            ptr,
-            layout,
-            offset: 0,
-        }
+        Self { ptr, layout }
     }
 
-    fn alloc_aligned(&mut self, size: usize, align: usize) -> Option<NonNull<u8>> {
-        let aligned_offset = (self.offset + align - 1) & !(align - 1);
-        let end = aligned_offset.checked_add(size)?;
-        if end > self.layout.size() {
-            return None;
-        }
-        self.offset = end;
-        // SAFETY: `aligned_offset < self.layout.size()` within the allocated page.
-        let ptr = unsafe { self.ptr.as_ptr().add(aligned_offset) };
-        NonNull::new(ptr)
+    #[inline(always)]
+    fn start(&self) -> *mut u8 {
+        self.ptr.as_ptr()
     }
 
-    fn reset(&mut self) {
-        self.offset = 0;
+    #[inline(always)]
+    fn end(&self) -> *mut u8 {
+        // SAFETY: `self.layout.size()` is the exact allocated byte length of `self.ptr`.
+        unsafe { self.ptr.as_ptr().add(self.layout.size()) }
+    }
+
+    #[inline(always)]
+    fn capacity(&self) -> usize {
+        self.layout.size()
     }
 }
 
@@ -58,6 +73,10 @@ impl Drop for ArenaPage {
 
 /// Mimalloc-inspired page-segmented bump arena for fast, cache-line-aligned allocations.
 pub struct BumpArena {
+    // Cached cursor pointers into `pages[current_page]`.
+    // Invariant: `ptr` is 8-byte aligned and `pages[current_page].start() <= ptr <= end == pages[current_page].end()`.
+    ptr: *mut u8,
+    end: *mut u8,
     pages: Vec<ArenaPage>,
     current_page: usize,
     page_size: usize,
@@ -72,79 +91,172 @@ impl BumpArena {
 
     pub fn with_page_size(page_size: usize) -> Self {
         let first = ArenaPage::new(page_size);
+        let ptr = first.start();
+        let end = first.end();
+        let page_size = first.capacity();
         Self {
+            ptr,
+            end,
             pages: vec![first],
             current_page: 0,
-            page_size: page_size.max(CACHE_LINE_ALIGN),
+            page_size,
             bytes_allocated: 0,
             alloc_count: 0,
         }
     }
 
     /// Allocates a mutable slice of `len` copies of `init` in the arena.
+    #[inline(always)]
     pub fn alloc_slice_fill<T: Copy>(&mut self, len: usize, init: T) -> &mut [T] {
         if len == 0 {
             return &mut [];
         }
-        let size = std::mem::size_of::<T>()
-            .checked_mul(len)
-            .expect("allocation size overflow");
-        let align = std::mem::align_of::<T>().max(8);
-        let ptr = self.alloc_raw(size, align).cast::<T>();
-        // SAFETY: `ptr` is valid, aligned for `T`, and has capacity for `len` elements.
-        let slice = unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), len) };
-        slice.fill(init);
-        slice
+        if std::mem::size_of::<T>() == 0 {
+            // SAFETY: `T` is zero-sized, so `NonNull::dangling()` is valid and aligned for any `len`.
+            return unsafe { std::slice::from_raw_parts_mut(NonNull::dangling().as_ptr(), len) };
+        }
+        let ptr = self.alloc_typed::<T>(len);
+        // SAFETY: `ptr` is valid for writes of `len` elements of `T` and properly aligned.
+        unsafe {
+            let uninit =
+                std::slice::from_raw_parts_mut(ptr.cast::<std::mem::MaybeUninit<T>>(), len);
+            uninit.fill(std::mem::MaybeUninit::new(init));
+            std::slice::from_raw_parts_mut(ptr, len)
+        }
     }
 
     /// Copies an existing slice into the arena and returns a mutable reference to it.
+    #[inline(always)]
     pub fn alloc_slice_copy<T: Copy>(&mut self, src: &[T]) -> &mut [T] {
-        if src.is_empty() {
+        let len = src.len();
+        if len == 0 {
             return &mut [];
         }
-        let size = std::mem::size_of_val(src);
-        let align = std::mem::align_of::<T>().max(8);
-        let ptr = self.alloc_raw(size, align).cast::<T>();
-        // SAFETY: `ptr` is non-overlapping with `src` and sized for `src.len()` elements.
+        if std::mem::size_of::<T>() == 0 {
+            // SAFETY: `T` is zero-sized, so `NonNull::dangling()` is valid and aligned for any `len`.
+            return unsafe { std::slice::from_raw_parts_mut(NonNull::dangling().as_ptr(), len) };
+        }
+        let ptr = self.alloc_typed::<T>(len);
+        // SAFETY: `ptr` is non-overlapping with `src`, aligned for `T`, and sized for `len` elements.
         unsafe {
-            std::ptr::copy_nonoverlapping(src.as_ptr(), ptr.as_ptr(), src.len());
-            std::slice::from_raw_parts_mut(ptr.as_ptr(), src.len())
+            std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, len);
+            std::slice::from_raw_parts_mut(ptr, len)
         }
     }
 
-    fn alloc_raw(&mut self, size: usize, align: usize) -> NonNull<u8> {
-        if let Some(ptr) = self.pages[self.current_page].alloc_aligned(size, align) {
-            self.bytes_allocated += size;
-            self.alloc_count += 1;
-            return ptr;
+    #[inline(always)]
+    fn alloc_typed<T>(&mut self, len: usize) -> *mut T {
+        let elem_size = std::mem::size_of::<T>();
+        let align = std::mem::align_of::<T>();
+        // Avoid divide-by-zero when monomorphized for ZSTs (handled before calling).
+        let divisor = if elem_size == 0 { 1 } else { elem_size };
+
+        if align <= MIN_ALLOC_ALIGN {
+            let avail = (self.end as usize) - (self.ptr as usize);
+            if len <= avail / divisor {
+                let bytes = len * elem_size;
+                let advance = if elem_size.is_multiple_of(MIN_ALLOC_ALIGN) {
+                    bytes
+                } else {
+                    (bytes + (MIN_ALLOC_ALIGN - 1)) & !(MIN_ALLOC_ALIGN - 1)
+                };
+                let p = self.ptr;
+                // SAFETY: `avail` is a multiple of 8 and `bytes <= avail`, so `advance <= avail`.
+                // Advancing via `ptr::add` stays within the active page and preserves provenance.
+                self.ptr = unsafe { p.add(advance) };
+                self.bytes_allocated += bytes;
+                self.alloc_count += 1;
+                return p.cast::<T>();
+            }
+            self.alloc_slow(len, elem_size, MIN_ALLOC_ALIGN).cast::<T>()
+        } else {
+            let cur = self.ptr as usize;
+            let end = self.end as usize;
+            let pad = align_padding(cur, align);
+            let avail = end - cur;
+            if pad <= avail && len <= (avail - pad) / divisor {
+                let bytes = len * elem_size;
+                let total = pad + bytes;
+                let advance = if elem_size.is_multiple_of(MIN_ALLOC_ALIGN) {
+                    total
+                } else {
+                    (total + (MIN_ALLOC_ALIGN - 1)) & !(MIN_ALLOC_ALIGN - 1)
+                };
+                // SAFETY: `pad <= advance <= avail`, so both `p` and `self.ptr` stay within
+                // the active page bounds and preserve provenance.
+                let p = unsafe { self.ptr.add(pad) };
+                // SAFETY: `advance <= avail` keeps `self.ptr` within `[start, end]` and 8-byte aligned.
+                self.ptr = unsafe { self.ptr.add(advance) };
+                self.bytes_allocated += bytes;
+                self.alloc_count += 1;
+                return p.cast::<T>();
+            }
+            self.alloc_slow(len, elem_size, align).cast::<T>()
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_slow(&mut self, len: usize, elem_size: usize, align: usize) -> *mut u8 {
+        let size = elem_size
+            .checked_mul(len)
+            .expect("allocation size overflow");
+        let rounded_size = size
+            .checked_add(MIN_ALLOC_ALIGN - 1)
+            .map(|v| v & !(MIN_ALLOC_ALIGN - 1))
+            .expect("allocation size overflow");
+
         // Try reusing an existing page if reset() was called previously.
         while self.current_page + 1 < self.pages.len() {
             self.current_page += 1;
-            if let Some(ptr) = self.pages[self.current_page].alloc_aligned(size, align) {
-                self.bytes_allocated += size;
-                self.alloc_count += 1;
-                return ptr;
+            let page = &self.pages[self.current_page];
+            let start = page.start();
+            let end = page.end();
+            let pad = align_padding(start as usize, align);
+            let cap = page.capacity();
+            if let Some(total) = pad.checked_add(rounded_size) {
+                if total <= cap {
+                    // SAFETY: `pad <= total <= cap`, so both pointers remain within `page`.
+                    let p = unsafe { start.add(pad) };
+                    // SAFETY: `total` is 8-byte aligned and `total <= cap`.
+                    self.ptr = unsafe { start.add(total) };
+                    self.end = end;
+                    self.bytes_allocated += size;
+                    self.alloc_count += 1;
+                    return p;
+                }
             }
         }
-        let new_cap = self.page_size.max(size + align);
-        let mut page = ArenaPage::new(new_cap);
-        let ptr = page
-            .alloc_aligned(size, align)
-            .expect("fresh page must satisfy allocation");
+
+        let required = rounded_size
+            .checked_add(align)
+            .expect("allocation size overflow");
+        let new_cap = self.page_size.max(required);
+        let page = ArenaPage::new(new_cap);
+        let start = page.start();
+        let end = page.end();
+        let pad = align_padding(start as usize, align);
+        let total = pad + rounded_size;
+        debug_assert!(total <= page.capacity());
+        // SAFETY: `page.capacity() >= rounded_size + align` and `pad < align`, so `pad <= total <= page.capacity()`.
+        let p = unsafe { start.add(pad) };
+        // SAFETY: `total` is 8-byte aligned and `total <= page.capacity()`.
+        self.ptr = unsafe { start.add(total) };
+        self.end = end;
         self.pages.push(page);
         self.current_page = self.pages.len() - 1;
         self.bytes_allocated += size;
         self.alloc_count += 1;
-        ptr
+        p
     }
 
-    /// Resets all pages in O(pages) without returning memory to the OS.
+    /// Resets the arena in O(1) without returning memory to the OS.
+    #[inline(always)]
     pub fn reset(&mut self) {
-        for page in &mut self.pages {
-            page.reset();
-        }
         self.current_page = 0;
+        let first = &self.pages[0];
+        self.ptr = first.start();
+        self.end = first.end();
         self.bytes_allocated = 0;
         self.alloc_count = 0;
     }
