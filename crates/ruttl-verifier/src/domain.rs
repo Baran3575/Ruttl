@@ -1,29 +1,150 @@
 use std::collections::{HashMap, HashSet};
 
-use ruttl_frontend::ast::{BinOp, Expr, ExprKind, UnaryOp};
+use ruttl_frontend::ast::{BinOp, Expr, ExprKind, TypeRef, UnaryOp};
 
-/// Closed integer interval `[lo, hi]` with `None` representing +/- infinity.
+/// Fixed-width integer type tracked by the static verifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntType {
+    I8,
+    I16,
+    I32,
+    I64,
+    I128,
+    Isize,
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+    Usize,
+}
+
+impl IntType {
+    pub fn from_type_ref(ty: &TypeRef) -> Option<Self> {
+        let TypeRef::Named(name) = ty else {
+            return None;
+        };
+        match name.as_str() {
+            "i8" => Some(Self::I8),
+            "i16" => Some(Self::I16),
+            "i32" => Some(Self::I32),
+            "i64" => Some(Self::I64),
+            "i128" => Some(Self::I128),
+            "isize" => Some(Self::Isize),
+            "u8" => Some(Self::U8),
+            "u16" => Some(Self::U16),
+            "u32" => Some(Self::U32),
+            "u64" => Some(Self::U64),
+            "u128" => Some(Self::U128),
+            "usize" => Some(Self::Usize),
+            _ => None,
+        }
+    }
+
+    pub const fn is_unsigned(self) -> bool {
+        matches!(
+            self,
+            Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::U128 | Self::Usize
+        )
+    }
+
+    pub const fn is_signed(self) -> bool {
+        !self.is_unsigned()
+    }
+
+    /// Full representable interval for this integer type.
+    /// `u128::MAX` exceeds `i128::MAX`, so `U128` uses `hi: None`.
+    pub const fn bounds(self) -> Interval {
+        match self {
+            Self::I8 => Interval {
+                lo: Some(i8::MIN as i128),
+                hi: Some(i8::MAX as i128),
+            },
+            Self::I16 => Interval {
+                lo: Some(i16::MIN as i128),
+                hi: Some(i16::MAX as i128),
+            },
+            Self::I32 => Interval {
+                lo: Some(i32::MIN as i128),
+                hi: Some(i32::MAX as i128),
+            },
+            Self::I64 => Interval {
+                lo: Some(i64::MIN as i128),
+                hi: Some(i64::MAX as i128),
+            },
+            Self::I128 => Interval {
+                lo: Some(i128::MIN),
+                hi: Some(i128::MAX),
+            },
+            Self::Isize => Interval {
+                lo: Some(isize::MIN as i128),
+                hi: Some(isize::MAX as i128),
+            },
+            Self::U8 => Interval {
+                lo: Some(0),
+                hi: Some(u8::MAX as i128),
+            },
+            Self::U16 => Interval {
+                lo: Some(0),
+                hi: Some(u16::MAX as i128),
+            },
+            Self::U32 => Interval {
+                lo: Some(0),
+                hi: Some(u32::MAX as i128),
+            },
+            Self::U64 => Interval {
+                lo: Some(0),
+                hi: Some(u64::MAX as i128),
+            },
+            Self::Usize => Interval {
+                lo: Some(0),
+                hi: Some(usize::MAX as i128),
+            },
+            Self::U128 => Interval {
+                lo: Some(0),
+                hi: None,
+            },
+        }
+    }
+
+    /// Returns `true` iff every value in `iv` is statically known to fit in `self`.
+    pub fn contains_interval(self, iv: Interval) -> bool {
+        let (Some(lo), Some(hi)) = (iv.lo, iv.hi) else {
+            return false;
+        };
+        let bounds = self.bounds();
+        let lo_ok = bounds.lo.is_none_or(|min| lo >= min);
+        let hi_ok = bounds.hi.is_none_or(|max| hi <= max);
+        lo_ok && hi_ok
+    }
+}
+
+/// Closed integer interval `[lo, hi]` backed by `i128`, with `None` representing +/- infinity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Interval {
-    pub lo: Option<i64>,
-    pub hi: Option<i64>,
+    pub lo: Option<i128>,
+    pub hi: Option<i128>,
 }
 
 impl Interval {
     pub const TOP: Self = Self { lo: None, hi: None };
 
-    pub const fn exact(v: i64) -> Self {
+    pub const fn exact(v: i128) -> Self {
         Self {
             lo: Some(v),
             hi: Some(v),
         }
     }
 
-    pub const fn at_least(lo: i64) -> Self {
+    pub const fn at_least(lo: i128) -> Self {
         Self {
             lo: Some(lo),
             hi: None,
         }
+    }
+
+    pub const fn for_int_type(ty: IntType) -> Self {
+        ty.bounds()
     }
 
     pub fn join(self, other: Self) -> Self {
@@ -38,20 +159,56 @@ impl Interval {
         Self { lo, hi }
     }
 
-    pub fn interval_add(self, other: Self) -> Self {
-        let lo = self.lo.zip(other.lo).and_then(|(a, b)| a.checked_add(b));
-        let hi = self.hi.zip(other.hi).and_then(|(a, b)| a.checked_add(b));
+    pub fn intersect(self, other: Self) -> Self {
+        let lo = match (self.lo, other.lo) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let hi = match (self.hi, other.hi) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         Self { lo, hi }
     }
 
-    pub fn interval_sub(self, other: Self) -> Self {
-        let lo = self.lo.zip(other.hi).and_then(|(a, b)| a.checked_sub(b));
-        let hi = self.hi.zip(other.lo).and_then(|(a, b)| a.checked_sub(b));
-        Self { lo, hi }
+    fn widen_on_overflow(raw: Self, ty: Option<IntType>) -> (Self, bool) {
+        match ty {
+            Some(int_ty) => {
+                if int_ty.contains_interval(raw) {
+                    (raw, false)
+                } else {
+                    (int_ty.bounds(), true)
+                }
+            }
+            None => (Self::TOP, true),
+        }
     }
 
-    pub fn interval_mul(self, other: Self) -> Self {
-        match (self.lo, self.hi, other.lo, other.hi) {
+    pub fn checked_add_for_type(self, other: Self, ty: Option<IntType>) -> (Self, bool) {
+        let raw = Self {
+            lo: self.lo.zip(other.lo).and_then(|(a, b)| a.checked_add(b)),
+            hi: self.hi.zip(other.hi).and_then(|(a, b)| a.checked_add(b)),
+        };
+        Self::widen_on_overflow(raw, ty)
+    }
+
+    pub fn checked_sub_for_type(self, other: Self, ty: Option<IntType>) -> (Self, bool) {
+        let raw = Self {
+            lo: self.lo.zip(other.hi).and_then(|(a, b)| a.checked_sub(b)),
+            hi: self.hi.zip(other.lo).and_then(|(a, b)| a.checked_sub(b)),
+        };
+        Self::widen_on_overflow(raw, ty)
+    }
+
+    pub fn checked_mul_for_type(self, other: Self, ty: Option<IntType>) -> (Self, bool) {
+        if self.is_eq_const(0) || other.is_eq_const(0) {
+            return (Self::exact(0), false);
+        }
+        let raw = match (self.lo, self.hi, other.lo, other.hi) {
             (Some(a1), Some(a2), Some(b1), Some(b2)) => {
                 let candidates = [
                     a1.checked_mul(b1),
@@ -60,37 +217,74 @@ impl Interval {
                     a2.checked_mul(b2),
                 ];
                 if candidates.iter().all(Option::is_some) {
-                    let vals: Vec<i64> = candidates.into_iter().flatten().collect();
-                    return Self {
+                    let vals: Vec<i128> = candidates.into_iter().flatten().collect();
+                    Self {
                         lo: vals.iter().copied().min(),
                         hi: vals.iter().copied().max(),
-                    };
+                    }
+                } else {
+                    Self::TOP
                 }
-                Self::TOP
             }
-            (Some(a1), _, Some(b1), _) if a1 >= 0 && b1 >= 0 => Self::at_least(0),
             _ => Self::TOP,
-        }
+        };
+        Self::widen_on_overflow(raw, ty)
     }
 
-    pub fn is_ge_const(self, k: i64) -> bool {
+    pub fn checked_neg_for_type(self, ty: Option<IntType>) -> (Self, bool) {
+        let raw = Self {
+            lo: self.hi.and_then(i128::checked_neg),
+            hi: self.lo.and_then(i128::checked_neg),
+        };
+        Self::widen_on_overflow(raw, ty)
+    }
+
+    pub fn interval_add(self, other: Self, ty: Option<IntType>) -> Self {
+        self.checked_add_for_type(other, ty).0
+    }
+
+    pub fn interval_sub(self, other: Self, ty: Option<IntType>) -> Self {
+        self.checked_sub_for_type(other, ty).0
+    }
+
+    pub fn interval_mul(self, other: Self, ty: Option<IntType>) -> Self {
+        self.checked_mul_for_type(other, ty).0
+    }
+
+    pub fn interval_neg(self, ty: Option<IntType>) -> Self {
+        self.checked_neg_for_type(ty).0
+    }
+
+    pub fn is_ge_const(self, k: i128) -> bool {
         self.lo.is_some_and(|lo| lo >= k)
     }
 
-    pub fn is_gt_const(self, k: i64) -> bool {
+    pub fn is_gt_const(self, k: i128) -> bool {
         self.lo.is_some_and(|lo| lo > k)
     }
 
-    pub fn is_le_const(self, k: i64) -> bool {
+    pub fn is_le_const(self, k: i128) -> bool {
         self.hi.is_some_and(|hi| hi <= k)
     }
 
-    pub fn is_lt_const(self, k: i64) -> bool {
+    pub fn is_lt_const(self, k: i128) -> bool {
         self.hi.is_some_and(|hi| hi < k)
     }
 
-    pub fn is_eq_const(self, k: i64) -> bool {
+    pub fn is_eq_const(self, k: i128) -> bool {
         self.lo == Some(k) && self.hi == Some(k)
+    }
+
+    pub fn is_ne_const(self, k: i128) -> bool {
+        self.is_lt_const(k) || self.is_gt_const(k)
+    }
+
+    pub fn excludes_zero(self) -> bool {
+        self.is_ne_const(0)
+    }
+
+    pub fn contains_value(self, k: i128) -> bool {
+        self.lo.is_none_or(|lo| lo <= k) && self.hi.is_none_or(|hi| hi >= k)
     }
 }
 
@@ -98,12 +292,18 @@ impl Interval {
 #[derive(Debug, Clone, Default)]
 pub struct ConstraintEnv {
     pub intervals: HashMap<String, Interval>,
+    /// Integer width and signedness tracked per variable.
+    pub var_types: HashMap<String, IntType>,
+    /// Integer element type tracked per slice parameter.
+    pub slice_elem_types: HashMap<String, IntType>,
+    /// Variables statically proven to be non-zero (`var != 0`).
+    pub non_zero_vars: HashSet<String>,
     /// Slices proven to have equal length.
     pub equal_lens: HashMap<String, HashSet<String>>,
     /// Variables proven to satisfy `var < slice.len()`.
     pub lt_slice_len: HashMap<String, HashSet<String>>,
     /// Proven minimum length of a slice (`slice.len() >= k`).
-    pub min_slice_len: HashMap<String, i64>,
+    pub min_slice_len: HashMap<String, i128>,
     /// Local/temporary variables known to equal `slice.len()`.
     pub slice_len_vars: HashMap<String, String>,
     /// Local/temporary boolean variables bound to pure condition expressions.
@@ -111,12 +311,50 @@ pub struct ConstraintEnv {
 }
 
 impl ConstraintEnv {
+    pub fn set_var_type(&mut self, var: impl Into<String>, ty: IntType) {
+        self.var_types.insert(var.into(), ty);
+    }
+
+    pub fn get_var_type(&self, var: &str) -> Option<IntType> {
+        self.var_types.get(var).copied()
+    }
+
+    pub fn is_var_unsigned(&self, var: &str) -> bool {
+        self.var_types.get(var).is_some_and(|ty| ty.is_unsigned())
+    }
+
+    pub fn set_slice_elem_type(&mut self, slice: impl Into<String>, ty: IntType) {
+        self.slice_elem_types.insert(slice.into(), ty);
+    }
+
+    pub fn get_slice_elem_type(&self, slice: &str) -> Option<IntType> {
+        self.slice_elem_types.get(slice).copied()
+    }
+
+    pub fn is_var_non_zero(&self, var: &str) -> bool {
+        self.non_zero_vars.contains(var) || self.get_interval(var).excludes_zero()
+    }
+
     pub fn set_interval(&mut self, var: impl Into<String>, iv: Interval) {
-        self.intervals.insert(var.into(), iv);
+        let var = var.into();
+        let bounded = if let Some(ty) = self.var_types.get(&var).copied() {
+            iv.intersect(ty.bounds())
+        } else {
+            iv
+        };
+        if bounded.excludes_zero() {
+            self.non_zero_vars.insert(var.clone());
+        }
+        self.intervals.insert(var, bounded);
     }
 
     pub fn get_interval(&self, var: &str) -> Interval {
-        self.intervals.get(var).copied().unwrap_or(Interval::TOP)
+        self.intervals.get(var).copied().unwrap_or_else(|| {
+            self.var_types
+                .get(var)
+                .copied()
+                .map_or(Interval::TOP, IntType::bounds)
+        })
     }
 
     pub fn set_slice_len_var(&mut self, var: impl Into<String>, slice: impl Into<String>) {
@@ -139,6 +377,7 @@ impl ConstraintEnv {
     pub fn invalidate_var(&mut self, var: &str) {
         self.lt_slice_len.remove(var);
         self.intervals.remove(var);
+        self.non_zero_vars.remove(var);
         self.slice_len_vars.remove(var);
         self.bool_exprs.remove(var);
         self.bool_exprs
@@ -156,6 +395,26 @@ impl ConstraintEnv {
                 }
             }
         }
+
+        let mut var_types = HashMap::new();
+        for (var, ty_a) in &self.var_types {
+            if other.var_types.get(var) == Some(ty_a) {
+                var_types.insert(var.clone(), *ty_a);
+            }
+        }
+
+        let mut slice_elem_types = HashMap::new();
+        for (slice, ty_a) in &self.slice_elem_types {
+            if other.slice_elem_types.get(slice) == Some(ty_a) {
+                slice_elem_types.insert(slice.clone(), *ty_a);
+            }
+        }
+
+        let non_zero_vars: HashSet<String> = self
+            .non_zero_vars
+            .intersection(&other.non_zero_vars)
+            .cloned()
+            .collect();
 
         let mut equal_lens = HashMap::new();
         for (slice, group_a) in &self.equal_lens {
@@ -200,6 +459,9 @@ impl ConstraintEnv {
 
         Self {
             intervals,
+            var_types,
+            slice_elem_types,
+            non_zero_vars,
             equal_lens,
             lt_slice_len,
             min_slice_len,
@@ -231,7 +493,7 @@ impl ConstraintEnv {
                 .is_some_and(|group| group.contains(b))
     }
 
-    pub fn min_len(&self, slice: &str) -> i64 {
+    pub fn min_len(&self, slice: &str) -> i128 {
         let mut min_v = self.min_slice_len.get(slice).copied().unwrap_or(0).max(0);
         if let Some(group) = self.equal_lens.get(slice) {
             for eq_slice in group {
@@ -303,12 +565,24 @@ impl ConstraintEnv {
                 }
             }
             ExprKind::Binary {
+                op: BinOp::Ne,
+                lhs,
+                rhs,
+            } => {
+                if let (ExprKind::Ident(v), Some(0)) = (&lhs.kind, int_lit_value(rhs)) {
+                    self.assume_var_non_zero(v);
+                } else if let (Some(0), ExprKind::Ident(v)) = (int_lit_value(lhs), &rhs.kind) {
+                    self.assume_var_non_zero(v);
+                }
+            }
+            ExprKind::Binary {
                 op: BinOp::Lt,
                 lhs,
                 rhs,
             } => {
                 if let (ExprKind::Ident(v), Some(slice)) = (&lhs.kind, slice_len_target(rhs)) {
                     self.assert_var_lt_slice_len(v, &slice);
+                    self.maybe_assume_non_negative_on_len_check(v);
                 } else if let (Some(k), Some(slice)) = (int_lit_value(lhs), slice_len_target(rhs)) {
                     let e = self.min_slice_len.entry(slice).or_insert(0);
                     *e = (*e).max(k.saturating_add(1));
@@ -397,6 +671,7 @@ impl ConstraintEnv {
             } => {
                 if let (Some(slice), ExprKind::Ident(v)) = (slice_len_target(lhs), &rhs.kind) {
                     self.assert_var_lt_slice_len(v, &slice);
+                    self.maybe_assume_non_negative_on_len_check(v);
                 } else if let (Some(slice), Some(k)) = (slice_len_target(lhs), int_lit_value(rhs)) {
                     let e = self.min_slice_len.entry(slice).or_insert(0);
                     *e = (*e).max(k.saturating_add(1));
@@ -423,6 +698,41 @@ impl ConstraintEnv {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn maybe_assume_non_negative_on_len_check(&mut self, var: &str) {
+        let cur = self.get_interval(var);
+        if self.is_var_unsigned(var) || cur.lo.is_some_and(|lo| lo >= 0) {
+            self.set_interval(
+                var.to_string(),
+                Interval {
+                    lo: Some(cur.lo.map_or(0, |l| l.max(0))),
+                    hi: cur.hi,
+                },
+            );
+        }
+    }
+
+    fn assume_var_non_zero(&mut self, var: &str) {
+        self.non_zero_vars.insert(var.to_string());
+        let cur = self.get_interval(var);
+        if cur.lo == Some(0) {
+            self.set_interval(
+                var.to_string(),
+                Interval {
+                    lo: Some(1),
+                    hi: cur.hi,
+                },
+            );
+        } else if cur.hi == Some(0) {
+            self.set_interval(
+                var.to_string(),
+                Interval {
+                    lo: cur.lo,
+                    hi: Some(-1),
+                },
+            );
         }
     }
 
@@ -459,19 +769,54 @@ impl ConstraintEnv {
         }
     }
 
+    pub fn infer_expr_int_type(&self, expr: &Expr) -> Option<IntType> {
+        match &expr.kind {
+            ExprKind::IntLit(_) => Some(IntType::I64),
+            ExprKind::Ident(v) => {
+                if self.slice_len_vars.contains_key(v) {
+                    Some(IntType::Usize)
+                } else {
+                    self.get_var_type(v)
+                }
+            }
+            ExprKind::MethodCall { .. } => {
+                if slice_len_target(expr).is_some() {
+                    Some(IntType::Usize)
+                } else {
+                    None
+                }
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } => self.infer_expr_int_type(inner),
+            ExprKind::Binary { lhs, rhs, .. } => self
+                .infer_expr_int_type(lhs)
+                .or_else(|| self.infer_expr_int_type(rhs)),
+            ExprKind::Cast { ty, .. } => IntType::from_type_ref(ty),
+            _ => None,
+        }
+    }
+
     pub fn eval_expr_interval(&self, expr: &Expr) -> Interval {
         match &expr.kind {
-            ExprKind::IntLit(k) => Interval::exact(*k),
+            ExprKind::IntLit(k) => Interval::exact(*k as i128),
             ExprKind::Ident(v) => {
                 if let Some(slice) = self.slice_len_vars.get(v) {
-                    Interval::at_least(self.min_len(slice))
+                    Interval {
+                        lo: Some(self.min_len(slice)),
+                        hi: IntType::Usize.bounds().hi,
+                    }
                 } else {
                     self.get_interval(v)
                 }
             }
             ExprKind::MethodCall { .. } => {
                 if let Some(slice) = slice_len_target(expr) {
-                    Interval::at_least(self.min_len(&slice))
+                    Interval {
+                        lo: Some(self.min_len(&slice)),
+                        hi: IntType::Usize.bounds().hi,
+                    }
                 } else {
                     Interval::TOP
                 }
@@ -481,18 +826,16 @@ impl ConstraintEnv {
                 expr: inner,
             } => {
                 let iv = self.eval_expr_interval(inner);
-                Interval {
-                    lo: iv.hi.and_then(i64::checked_neg),
-                    hi: iv.lo.and_then(i64::checked_neg),
-                }
+                iv.interval_neg(self.infer_expr_int_type(inner))
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 let l = self.eval_expr_interval(lhs);
                 let r = self.eval_expr_interval(rhs);
+                let ty = self.infer_expr_int_type(expr);
                 match op {
-                    BinOp::Add => l.interval_add(r),
-                    BinOp::Sub => l.interval_sub(r),
-                    BinOp::Mul => l.interval_mul(r),
+                    BinOp::Add => l.interval_add(r, ty),
+                    BinOp::Sub => l.interval_sub(r, ty),
+                    BinOp::Mul => l.interval_mul(r, ty),
                     _ => Interval::TOP,
                 }
             }
@@ -564,6 +907,15 @@ impl ConstraintEnv {
                 lhs,
                 rhs,
             } => {
+                if let (ExprKind::Ident(v), Some(0)) = (&lhs.kind, int_lit_value(rhs)) {
+                    if self.is_var_non_zero(v) {
+                        return true;
+                    }
+                } else if let (Some(0), ExprKind::Ident(v)) = (int_lit_value(lhs), &rhs.kind) {
+                    if self.is_var_non_zero(v) {
+                        return true;
+                    }
+                }
                 let l = self.eval_expr_interval(lhs);
                 let r = self.eval_expr_interval(rhs);
                 l.hi.zip(r.lo).is_some_and(|(a, b)| a < b)
@@ -631,6 +983,7 @@ impl ConstraintEnv {
     }
 
     pub fn is_const_in_bounds(&self, idx: i64, slice: &str) -> bool {
+        let idx = idx as i128;
         idx >= 0 && idx < self.min_len(slice)
     }
 }
@@ -686,13 +1039,13 @@ pub fn slice_len_target(expr: &Expr) -> Option<String> {
     None
 }
 
-fn int_lit_value(expr: &Expr) -> Option<i64> {
+pub fn int_lit_value(expr: &Expr) -> Option<i128> {
     match &expr.kind {
-        ExprKind::IntLit(k) => Some(*k),
+        ExprKind::IntLit(k) => Some(*k as i128),
         ExprKind::Unary {
             op: UnaryOp::Neg,
             expr,
-        } => int_lit_value(expr).and_then(i64::checked_neg),
+        } => int_lit_value(expr).and_then(i128::checked_neg),
         _ => None,
     }
 }

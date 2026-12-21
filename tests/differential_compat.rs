@@ -69,7 +69,6 @@ fn differential_dot_product_matches_standard_rust() {
         "diff_dot_product",
         r#"
             #[requires(a.len() == b.len())]
-            #[total]
             pub fn dot_i64(a: &[i64], b: &[i64]) -> i64 {
                 let mut acc: i64 = 0;
                 for i in 0..a.len() {
@@ -94,7 +93,6 @@ fn differential_three_slice_linear_combination_matches_standard_rust() {
         "diff_three_slice",
         r#"
             #[requires(a.len() == b.len() && b.len() == out.len())]
-            #[total]
             pub fn fused_add_mul(a: &[i64], b: &[i64], out: &mut [i64], scale: i64) {
                 for i in 0..a.len() {
                     out[i] = a[i] * scale + b[i];
@@ -119,7 +117,6 @@ fn differential_branching_and_algebraic_simplification_matches_standard_rust() {
     assert_differential_match(
         "diff_branch_algebra",
         r#"
-            #[total]
             pub fn poly(x: i64) -> i64 {
                 let zero_term: i64 = x * 0;
                 let id_term: i64 = x * 1 + 0;

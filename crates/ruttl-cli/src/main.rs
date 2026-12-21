@@ -300,7 +300,6 @@ fn cmd_compat(args: &[String]) -> ExitCode {
             name: "dot_product_i64",
             ruttl_kernel: r#"
                 #[requires(a.len() == b.len())]
-                #[total]
                 pub fn dot_i64(a: &[i64], b: &[i64]) -> i64 {
                     let mut acc: i64 = 0;
                     for i in 0..a.len() {
@@ -321,7 +320,6 @@ fn cmd_compat(args: &[String]) -> ExitCode {
             name: "scale_copy_i64",
             ruttl_kernel: r#"
                 #[requires(input.len() == output.len())]
-                #[total]
                 pub fn scale_copy(input: &[i64], output: &mut [i64], factor: i64) {
                     for i in 0..input.len() {
                         output[i] = input[i] * factor;
@@ -341,7 +339,6 @@ fn cmd_compat(args: &[String]) -> ExitCode {
         CompatCase {
             name: "algebraic_identities",
             ruttl_kernel: r#"
-                #[total]
                 pub fn compute(x: i64, y: i64) -> i64 {
                     let a: i64 = x + 0;
                     let b: i64 = y * 1;

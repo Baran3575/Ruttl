@@ -376,7 +376,6 @@ fn bench_compile_kernel(name: &str, src: &str) -> CompileBenchResult {
 
 const SAMPLE_DOT_KERNEL: &str = r#"
 #[requires(a.len() == b.len())]
-#[total]
 pub fn dot_i64(a: &[i64], b: &[i64]) -> i64 {
     let mut acc: i64 = 0;
     for i in 0..a.len() {
@@ -388,7 +387,6 @@ pub fn dot_i64(a: &[i64], b: &[i64]) -> i64 {
 
 const SAMPLE_STENCIL_KERNEL: &str = r#"
 #[requires(input.len() == output.len())]
-#[total]
 pub fn scale_copy(input: &[i64], output: &mut [i64], factor: i64) {
     for i in 0..input.len() {
         output[i] = input[i] * factor;

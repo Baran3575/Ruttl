@@ -1,7 +1,6 @@
 // Ruttl contract-verified elementwise vector scaling kernel
 
 #[requires(input.len() == output.len())]
-#[total]
 pub fn scale_copy(input: &[i64], output: &mut [i64], factor: i64) {
     for i in 0..input.len() {
         output[i] = input[i] * factor;
