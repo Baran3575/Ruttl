@@ -47,7 +47,7 @@ fn print_usage() {
            check <file>                                    Parse and lower a Ruttl/Rust file to MIR\n\
            verify <file> [--opt-level N] [--json]          Verify contracts and optimization soundness\n\
            build <file> [-o <out>] [--bin|--lib]           Compile with verified optimizations\n\
-                        [--opt-level N] [--emit-mir] [--emit-rust]\n\
+                        [--opt-level N] [--target-cpu <cpu>] [--emit-mir] [--emit-rust]\n\
            bench [--iterations N] [--json]                 Run baseline Rust vs Ruttl benchmarks\n\
            compat [--json]                                 Run differential Rust compatibility checks",
         env!("CARGO_PKG_VERSION")
@@ -167,6 +167,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut out_path: Option<PathBuf> = None;
     let mut opt_level = 3u8;
     let mut crate_type = CrateType::Lib;
+    let mut target_cpu: Option<String> = None;
     let mut emit_mir = false;
     let mut emit_rust = false;
 
@@ -183,6 +184,18 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 if let Some(v) = args.get(i + 1) {
                     opt_level = v.parse().unwrap_or(3);
                     i += 1;
+                }
+            }
+            "--target-cpu" => {
+                if let Some(v) = args.get(i + 1) {
+                    target_cpu = Some(v.clone());
+                    i += 1;
+                }
+            }
+            arg if arg.starts_with("--target-cpu=") => {
+                let cpu = &arg["--target-cpu=".len()..];
+                if !cpu.is_empty() {
+                    target_cpu = Some(cpu.to_string());
                 }
             }
             "--bin" => crate_type = CrateType::Bin,
@@ -209,6 +222,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         crate_type,
         output_path: out_path.clone(),
         use_unchecked: true,
+        target_cpu,
     };
 
     match compile_source(&src, &opts) {
@@ -358,6 +372,7 @@ fn cmd_compat(args: &[String]) -> ExitCode {
                 crate_type: CrateType::Bin,
                 output_path: None,
                 use_unchecked: false,
+                target_cpu: None,
             },
         );
         let opt_art = compile_source(
@@ -368,6 +383,7 @@ fn cmd_compat(args: &[String]) -> ExitCode {
                 crate_type: CrateType::Bin,
                 output_path: None,
                 use_unchecked: true,
+                target_cpu: None,
             },
         );
 
@@ -378,8 +394,8 @@ fn cmd_compat(args: &[String]) -> ExitCode {
                 let base_src = format!("{}\n{}", b.emitted_rust, case.harness_main);
                 let opt_src = format!("{}\n{}", o.emitted_rust, case.harness_main);
 
-                let c1 = compile_rust_with_rustc(&base_src, &base_bin, CrateType::Bin, 2);
-                let c2 = compile_rust_with_rustc(&opt_src, &opt_bin, CrateType::Bin, 3);
+                let c1 = compile_rust_with_rustc(&base_src, &base_bin, CrateType::Bin, 2, None);
+                let c2 = compile_rust_with_rustc(&opt_src, &opt_bin, CrateType::Bin, 3, None);
                 let res = match (c1, c2) {
                     (Ok(()), Ok(())) => {
                         let out1 = Command::new(&base_bin).output();

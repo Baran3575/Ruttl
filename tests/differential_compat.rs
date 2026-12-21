@@ -11,6 +11,7 @@ fn assert_differential_match(name: &str, ruttl_kernel: &str, harness_main: &str)
             crate_type: CrateType::Bin,
             output_path: None,
             use_unchecked: false,
+            target_cpu: None,
         },
     )
     .expect("baseline emit should succeed");
@@ -23,6 +24,7 @@ fn assert_differential_match(name: &str, ruttl_kernel: &str, harness_main: &str)
             crate_type: CrateType::Bin,
             output_path: None,
             use_unchecked: true,
+            target_cpu: None,
         },
     )
     .expect("Ruttl verified optimization should succeed");
@@ -37,9 +39,9 @@ fn assert_differential_match(name: &str, ruttl_kernel: &str, harness_main: &str)
     let base_src = format!("{}\n{}", base_art.emitted_rust, harness_main);
     let opt_src = format!("{}\n{}", opt_art.emitted_rust, harness_main);
 
-    compile_rust_with_rustc(&base_src, &base_bin, CrateType::Bin, 2)
+    compile_rust_with_rustc(&base_src, &base_bin, CrateType::Bin, 2, None)
         .expect("baseline rustc compile should succeed");
-    compile_rust_with_rustc(&opt_src, &opt_bin, CrateType::Bin, 3)
+    compile_rust_with_rustc(&opt_src, &opt_bin, CrateType::Bin, 3, None)
         .expect("Ruttl rustc compile should succeed");
 
     let out_base = Command::new(&base_bin)
