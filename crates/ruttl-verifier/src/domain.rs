@@ -115,6 +115,59 @@ impl ConstraintEnv {
         self.intervals.get(var).copied().unwrap_or(Interval::TOP)
     }
 
+    /// Invalidates all relational slice-bounds and interval knowledge for `var`.
+    pub fn invalidate_var(&mut self, var: &str) {
+        self.lt_slice_len.remove(var);
+        self.intervals.remove(var);
+    }
+
+    /// Computes the conservative lattice join of two constraint environments across control-flow merges.
+    pub fn join(&self, other: &Self) -> Self {
+        let mut intervals = HashMap::new();
+        for (var, iv_a) in &self.intervals {
+            if let Some(iv_b) = other.intervals.get(var) {
+                let joined = iv_a.join(*iv_b);
+                if joined != Interval::TOP {
+                    intervals.insert(var.clone(), joined);
+                }
+            }
+        }
+
+        let mut equal_lens = HashMap::new();
+        for (slice, group_a) in &self.equal_lens {
+            if let Some(group_b) = other.equal_lens.get(slice) {
+                let inter: HashSet<String> = group_a.intersection(group_b).cloned().collect();
+                if inter.len() > 1 {
+                    equal_lens.insert(slice.clone(), inter);
+                }
+            }
+        }
+
+        let mut lt_slice_len = HashMap::new();
+        for (var, slices_a) in &self.lt_slice_len {
+            if let Some(slices_b) = other.lt_slice_len.get(var) {
+                let inter: HashSet<String> = slices_a.intersection(slices_b).cloned().collect();
+                if !inter.is_empty() {
+                    lt_slice_len.insert(var.clone(), inter);
+                }
+            }
+        }
+
+        let mut min_slice_len = HashMap::new();
+        for (slice, &len_a) in &self.min_slice_len {
+            if let Some(&len_b) = other.min_slice_len.get(slice) {
+                min_slice_len.insert(slice.clone(), len_a.min(len_b));
+            }
+        }
+
+        Self {
+            intervals,
+            equal_lens,
+            lt_slice_len,
+            min_slice_len,
+        }
+    }
+
     pub fn add_equal_len(&mut self, a: &str, b: &str) {
         let mut group = HashSet::new();
         group.insert(a.to_string());
