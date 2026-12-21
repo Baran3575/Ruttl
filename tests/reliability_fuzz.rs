@@ -55,21 +55,29 @@ fn parse_fuzz_budget(default_secs: u64) -> Duration {
 #[test]
 fn fuzz_parser_never_panics_on_malformed_inputs() {
     let mut rng = DeterministicRng::new(0x5eed_cafe_1234_5678);
-    let alphabet: &[u8] =
-        b"fn let mut for in while if else return pub 0123456789 abcxyz_ #[](){};:.,+-*/=<>!&|^\" \n\t";
+    let alphabet: Vec<char> =
+        "fn let mut for in while if else return pub 0123456789 abcxyz_ #[](){};:.,+-*/=<>!&|^\"\\ \n\téñ€中🦀🚀"
+            .chars()
+            .collect();
 
     for _ in 0..300 {
         let len = rng.next_usize(128);
         let mut s = String::with_capacity(len);
         for _ in 0..len {
-            let b = alphabet[rng.next_usize(alphabet.len())];
-            s.push(b as char);
+            let ch = alphabet[rng.next_usize(alphabet.len())];
+            s.push(ch);
         }
         // Must either parse cleanly or return an Err(Diagnostic) — never panic.
-        if let Ok(ast) = parse_source(&s) {
-            let mut mir = Lowerer::lower_program(&ast);
-            let _ = optimize_program(&mut mir, OptConfig::for_level(3));
-            let _ = verify_program(&mir);
+        match parse_source(&s) {
+            Ok(ast) => {
+                let mut mir = Lowerer::lower_program(&ast);
+                let _ = optimize_program(&mut mir, OptConfig::for_level(3));
+                let _ = verify_program(&mir);
+            }
+            Err(diag) => {
+                let formatted = diag.format_with_source(&s);
+                assert!(!formatted.is_empty());
+            }
         }
     }
 }

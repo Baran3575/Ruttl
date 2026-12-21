@@ -263,9 +263,10 @@ impl<'a> Lexer<'a> {
                 b'0'..=b'9' => self.lex_number()?,
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.lex_ident_or_keyword(),
                 other => {
+                    let ch = self.src[self.pos..].chars().next().unwrap_or(other as char);
                     return Err(Diagnostic::error(
-                        format!("unexpected character '{}'", other as char),
-                        Span::new(start, self.pos + 1),
+                        format!("unexpected character '{ch}'"),
+                        Span::new(start, start + ch.len_utf8()),
                     ));
                 }
             };
@@ -284,6 +285,12 @@ impl<'a> Lexer<'a> {
 
     fn peek_next(&self) -> Option<u8> {
         self.bytes.get(self.pos + 1).copied()
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let ch = self.src[self.pos..].chars().next()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
     }
 
     fn skip_whitespace_and_comments(&mut self) -> Result<(), Diagnostic> {
@@ -342,28 +349,26 @@ impl<'a> Lexer<'a> {
         let start = self.pos;
         self.pos += 1; // opening quote
         let mut out = String::new();
-        while let Some(b) = self.peek() {
-            self.pos += 1;
-            match b {
-                b'"' => return Ok(TokenKind::StrLit(out)),
-                b'\\' => {
-                    let Some(esc) = self.peek() else {
+        while let Some(ch) = self.next_char() {
+            match ch {
+                '"' => return Ok(TokenKind::StrLit(out)),
+                '\\' => {
+                    let Some(esc) = self.next_char() else {
                         return Err(Diagnostic::error(
                             "unterminated escape sequence in string literal",
                             Span::new(start, self.pos),
                         ));
                     };
-                    self.pos += 1;
                     match esc {
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'\\' => out.push('\\'),
-                        b'"' => out.push('"'),
-                        other => out.push(other as char),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        '\\' => out.push('\\'),
+                        '"' => out.push('"'),
+                        other => out.push(other),
                     }
                 }
-                other => out.push(other as char),
+                other => out.push(other),
             }
         }
         Err(Diagnostic::error(
