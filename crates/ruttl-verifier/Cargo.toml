@@ -1,0 +1,13 @@
+[package]
+name = "ruttl-verifier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Static contract verifier and optimization soundness checker for Ruttl"
+
+[dependencies]
+ruttl-frontend = { path = "../ruttl-frontend" }
+ruttl-mir = { path = "../ruttl-mir" }
+
+[lints]
+workspace = true

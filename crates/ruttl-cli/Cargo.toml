@@ -1,0 +1,20 @@
+[package]
+name = "ruttl-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line compiler, verifier, compatibility tester, and benchmark driver for Ruttl"
+
+[[bin]]
+name = "ruttl"
+path = "src/main.rs"
+
+[dependencies]
+ruttl-benchmarks = { path = "../../benchmarks" }
+ruttl-codegen = { path = "../ruttl-codegen" }
+ruttl-frontend = { path = "../ruttl-frontend" }
+ruttl-mir = { path = "../ruttl-mir" }
+ruttl-verifier = { path = "../ruttl-verifier" }
+
+[lints]
+workspace = true

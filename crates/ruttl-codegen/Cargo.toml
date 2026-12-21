@@ -1,0 +1,14 @@
+[package]
+name = "ruttl-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Backend code generator and rustc driver for Ruttl"
+
+[dependencies]
+ruttl-frontend = { path = "../ruttl-frontend" }
+ruttl-mir = { path = "../ruttl-mir" }
+ruttl-verifier = { path = "../ruttl-verifier" }
+
+[lints]
+workspace = true

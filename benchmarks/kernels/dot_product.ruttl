@@ -1,0 +1,13 @@
+// Ruttl contract-verified dot product kernel
+// Precondition `a.len() == b.len()` allows Ruttl's MIR optimizer to eliminate
+// both bounds checks inside the loop and plan SIMD vectorization.
+
+#[requires(a.len() == b.len())]
+#[total]
+pub fn dot_i64(a: &[i64], b: &[i64]) -> i64 {
+    let mut acc: i64 = 0;
+    for i in 0..a.len() {
+        acc += a[i] * b[i];
+    }
+    return acc;
+}

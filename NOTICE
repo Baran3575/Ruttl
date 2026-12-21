@@ -1,0 +1,22 @@
+Ruttl
+Copyright (c) 2026 Baran3575
+
+This project is licensed under the MIT License (see LICENSE).
+
+Attribution & Inspiration
+-------------------------
+
+1. The Rust Programming Language (rust-lang/rust)
+   https://github.com/rust-lang/rust
+   Dual-licensed under the Apache License, Version 2.0 and the MIT License.
+   Ruttl is a Rust-compatible language fork and compiler/runtime project that
+   targets compatibility with Rust syntax, semantics, and ecosystem tooling.
+
+2. Rattle (anthropics/rattle)
+   https://github.com/anthropics/rattle
+   Licensed under the Apache License, Version 2.0.
+   Ruttl's verification-driven optimization architecture is inspired by
+   anthropics/rattle, including contract-backed zero-cost abstractions
+   (requires/ensures/total), formal MIR semantics, verified optimization
+   passes (bounds-check elimination and SIMD vectorization), mimalloc-inspired
+   arena allocation, and fast incremental compilation.

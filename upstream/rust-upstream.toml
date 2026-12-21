@@ -1,0 +1,28 @@
+# Upstream Rust tracking manifest for Ruttl
+# Ruttl tracks upstream rust-lang/rust releases for language syntax, standard
+# library semantics, and differential compatibility testing without vendoring
+# the full multi-GB rust-lang/rust git tree in this repository.
+
+[upstream]
+repository = "https://github.com/rust-lang/rust"
+target_version = "1.100.1"
+channel = "stable"
+edition_target = "2021"
+reference_commit = "20ddd0171"
+sync_policy = "track-stable-releases"
+
+[inspiration]
+repository = "https://github.com/anthropics/rattle"
+license = "Apache-2.0"
+concepts = [
+    "end-to-end formal verification down to machine code",
+    "requires/ensures/total function contracts",
+    "zero-cost abstractions via contract-proven bounds-check elimination",
+    "formal MIR semantics and verified optimization passes",
+    "mimalloc-inspired high-throughput allocator",
+    "fast incremental compilation (<100ms edit cycle)",
+]
+
+[compatibility]
+minimum_supported_rustc = "1.88.0"
+differential_suite = "tests/differential_compat.rs"
