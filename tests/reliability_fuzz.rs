@@ -29,6 +29,55 @@ fn fuzz_parser_never_panics_on_malformed_inputs() {
 }
 
 #[test]
+fn parser_rejects_adversarial_deep_nesting_without_stack_overflow() {
+    use ruttl_frontend::diagnostics::Span;
+    use ruttl_frontend::lexer::{Token, TokenKind};
+    use ruttl_frontend::parser::Parser;
+
+    const DEPTH: usize = 20_000;
+
+    let nested_parens = format!(
+        "fn f() -> i64 {{ {}1{} }}",
+        "(".repeat(DEPTH),
+        ")".repeat(DEPTH)
+    );
+    assert!(parse_source(&nested_parens).is_err());
+
+    let nested_unary = format!("fn f() -> i64 {{ {}1 }}", "-".repeat(DEPTH));
+    assert!(parse_source(&nested_unary).is_err());
+
+    let mut nested_else_if = String::from("fn f(x: i64) { if x == 0 {}");
+    for _ in 0..DEPTH {
+        nested_else_if.push_str(" else if x == 1 {}");
+    }
+    nested_else_if.push('}');
+    assert!(parse_source(&nested_else_if).is_err());
+
+    let nested_blocks = format!(
+        "fn f() {{ {} {} }}",
+        "while true { ".repeat(DEPTH),
+        "} ".repeat(DEPTH)
+    );
+    assert!(parse_source(&nested_blocks).is_err());
+
+    let nested_slices = format!(
+        "fn f(x: {}i64{}) {{}}",
+        "&[".repeat(DEPTH),
+        "]".repeat(DEPTH)
+    );
+    assert!(parse_source(&nested_slices).is_err());
+
+    // Direct Parser::new calls with empty or unterminated token vectors.
+    assert!(Parser::new(vec![]).parse_program().is_ok());
+    assert!(Parser::new(vec![]).parse_single_expr().is_err());
+    let unterminated = vec![Token {
+        kind: TokenKind::Fn,
+        span: Span::new(0, 2),
+    }];
+    assert!(Parser::new(unterminated).parse_program().is_err());
+}
+
+#[test]
 fn property_simd_kernels_exact_across_edge_lengths() {
     let mut rng = DeterministicRng::new(0x1337_beef);
     for len in [
