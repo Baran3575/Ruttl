@@ -616,3 +616,299 @@ fn postcond_ignores_while_mutation_is_rejected() {
         .iter()
         .any(|e| e.kind == VerificationKind::Postcondition));
 }
+
+#[test]
+fn pub_fn_requires_buf_len_ge_100_emits_entry_assert_and_panics_on_empty_slice() {
+    let src = r#"
+        #[requires(buf.len() >= 100)]
+        #[total]
+        pub fn read_99(buf: &[i64]) -> i64 {
+            return buf[99];
+        }
+    "#;
+    let artifact = compile_source(src, &CompileOptions::default()).expect("compile should succeed");
+    let assert_pos = artifact
+        .emitted_rust
+        .find("assert!(")
+        .expect("pub fn must emit entry assert!");
+    let unsafe_pos = artifact
+        .emitted_rust
+        .find("unsafe")
+        .expect("verified access should emit unchecked unsafe read");
+    assert!(
+        assert_pos < unsafe_pos,
+        "entry assert! must run before any unsafe access:\n{}",
+        artifact.emitted_rust
+    );
+    assert!(
+        artifact.emitted_rust.contains("(buf.len() >= 100)"),
+        "expected buf.len() >= 100 guard:\n{}",
+        artifact.emitted_rust
+    );
+
+    let tmp_dir = std::env::temp_dir().join("ruttl_soundness_tests");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Valid slice succeeds.
+    let ok_bin = tmp_dir.join(format!("pub_buf100_ok_{}", std::process::id()));
+    let ok_src = format!(
+        "{}\nfn main() {{ let data = [7i64; 100]; println!(\"{{}}\", read_99(&data)); }}\n",
+        artifact.emitted_rust
+    );
+    compile_rust_with_rustc(&ok_src, &ok_bin, CrateType::Bin, 3, None)
+        .expect("ok harness should compile");
+    let ok_out = Command::new(&ok_bin).output().expect("ok binary runs");
+    let _ = std::fs::remove_file(&ok_bin);
+    assert!(ok_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&ok_out.stdout).trim(), "7");
+
+    // Empty slice panics cleanly at the precondition assertion.
+    let panic_bin = tmp_dir.join(format!("pub_buf100_panic_{}", std::process::id()));
+    let panic_src = format!(
+        "{}\nfn main() {{ let _ = read_99(&[]); }}\n",
+        artifact.emitted_rust
+    );
+    compile_rust_with_rustc(&panic_src, &panic_bin, CrateType::Bin, 3, None)
+        .expect("panic harness should compile");
+    let panic_out = Command::new(&panic_bin)
+        .output()
+        .expect("panic binary runs");
+    let _ = std::fs::remove_file(&panic_bin);
+    assert!(
+        !panic_out.status.success(),
+        "empty slice call must panic at precondition check"
+    );
+    let stderr = String::from_utf8_lossy(&panic_out.stderr);
+    assert!(
+        stderr.contains("contract violation:"),
+        "expected contract violation panic, got: {stderr}"
+    );
+}
+
+#[test]
+fn private_helper_omits_redundant_runtime_assert_and_keeps_unchecked() {
+    let src = r#"
+        #[requires(buf.len() >= 100)]
+        #[total]
+        fn read_99_inner(buf: &[i64]) -> i64 {
+            return buf[99];
+        }
+
+        #[requires(data.len() >= 100)]
+        #[total]
+        pub fn read_99_pub(data: &[i64]) -> i64 {
+            return read_99_inner(data);
+        }
+    "#;
+    let artifact = compile_source(src, &CompileOptions::default()).expect("compile should succeed");
+    assert!(artifact.verification.is_ok());
+
+    let inner_start = artifact
+        .emitted_rust
+        .find("fn read_99_inner")
+        .expect("private helper should be emitted");
+    let pub_start = artifact
+        .emitted_rust
+        .find("pub fn read_99_pub")
+        .expect("pub wrapper should be emitted");
+    let inner_code = &artifact.emitted_rust[inner_start..pub_start];
+    let pub_code = &artifact.emitted_rust[pub_start..];
+
+    assert!(
+        !inner_code.contains("assert!("),
+        "private helper should not emit redundant runtime assert!:\n{inner_code}"
+    );
+    assert!(
+        inner_code.contains("get_unchecked"),
+        "private helper should retain unchecked indexing:\n{inner_code}"
+    );
+    assert!(
+        pub_code.contains("assert!("),
+        "pub entrypoint must emit runtime assert!:\n{pub_code}"
+    );
+}
+
+#[test]
+fn unsupported_requires_expr_fails_compilation() {
+    let src_call = r#"
+        #[requires(check_ext(buf))]
+        pub fn bad_call_req(buf: &[i64]) -> i64 {
+            return 0;
+        }
+    "#;
+    let err = compile_source(src_call, &CompileOptions::default())
+        .expect_err("function call in pub #[requires] must fail compilation");
+    assert!(
+        err.contains("cannot lower #[requires] contract"),
+        "unexpected error: {err}"
+    );
+
+    let src_method = r#"
+        #[requires(buf.non_pure_method())]
+        pub fn bad_method_req(buf: &[i64]) -> i64 {
+            return 0;
+        }
+    "#;
+    let err = compile_source(src_method, &CompileOptions::default())
+        .expect_err("unsupported method call in pub #[requires] must fail compilation");
+    assert!(
+        err.contains("cannot lower #[requires] contract"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn verify_program_rejects_unproven_internal_call_precondition() {
+    let src = r#"
+        #[requires(buf.len() >= 100)]
+        fn helper(buf: &[i64]) -> i64 {
+            return buf[99];
+        }
+
+        pub fn bad_caller(data: &[i64]) -> i64 {
+            return helper(data);
+        }
+    "#;
+    let ast = parse_source(src).unwrap();
+    let mut mir = Lowerer::lower_program(&ast);
+    optimize_program(&mut mir, OptConfig::for_level(3));
+    let report = verify_program(&mir);
+
+    assert!(!report.is_ok());
+    let caller_errors = &report.functions[1].errors;
+    assert!(
+        caller_errors
+            .iter()
+            .any(|e| e.kind == VerificationKind::Precondition && e.message.contains("helper")),
+        "expected Precondition error naming `helper`, got: {caller_errors:?}"
+    );
+}
+
+#[test]
+fn verify_program_rejects_unproven_internal_call_to_pub_callee_and_arity_mismatch() {
+    let src = r#"
+        #[requires(buf.len() >= 100)]
+        pub fn pub_callee(buf: &[i64]) -> i64 {
+            return buf[99];
+        }
+
+        pub fn bad_pub_caller(data: &[i64]) -> i64 {
+            return pub_callee(data);
+        }
+
+        pub fn bad_arity_caller(data: &[i64]) -> i64 {
+            return pub_callee(data, data);
+        }
+    "#;
+    let ast = parse_source(src).unwrap();
+    let mut mir = Lowerer::lower_program(&ast);
+    optimize_program(&mut mir, OptConfig::for_level(3));
+    let report = verify_program(&mir);
+
+    assert!(!report.is_ok());
+    assert!(report.functions[1]
+        .errors
+        .iter()
+        .any(|e| e.kind == VerificationKind::Precondition && e.message.contains("pub_callee")));
+    assert!(report.functions[2]
+        .errors
+        .iter()
+        .any(|e| e.kind == VerificationKind::Precondition && e.message.contains("expected 1")));
+}
+
+#[test]
+fn verify_program_accepts_proven_internal_calls_via_contract_and_control_flow() {
+    let src = r#"
+        #[requires(buf.len() >= 100)]
+        fn read_99(buf: &[i64]) -> i64 {
+            return buf[99];
+        }
+
+        #[requires(idx < buf.len())]
+        fn read_at(buf: &[i64], idx: usize) -> i64 {
+            return buf[idx];
+        }
+
+        #[requires(data.len() >= 100)]
+        pub fn via_contract(data: &[i64]) -> i64 {
+            return read_99(data);
+        }
+
+        pub fn via_if_branch(data: &[i64]) -> i64 {
+            if data.len() >= 100 {
+                return read_99(data);
+            }
+            return 0;
+        }
+
+        pub fn via_early_return(data: &[i64]) -> i64 {
+            if data.len() < 100 {
+                return 0;
+            }
+            return read_99(data);
+        }
+
+        pub fn via_for_loop(data: &[i64]) -> i64 {
+            let mut acc: i64 = 0;
+            for i in 0..data.len() {
+                acc += read_at(data, i);
+            }
+            return acc;
+        }
+    "#;
+    let ast = parse_source(src).unwrap();
+    let mut mir = Lowerer::lower_program(&ast);
+    optimize_program(&mut mir, OptConfig::for_level(3));
+    let report = verify_program(&mir);
+
+    assert!(
+        report.is_ok(),
+        "all proven internal calls should verify cleanly, got: {:?}",
+        report.functions
+    );
+}
+
+#[test]
+fn compile_source_with_verify_false_never_emits_unchecked_or_unsafe() {
+    let src = r#"
+        #[requires(buf.len() >= 100)]
+        pub fn read_99(buf: &[i64]) -> i64 {
+            return buf[99];
+        }
+
+        #[requires(a.len() == b.len())]
+        pub fn dot(a: &[i64], b: &[i64]) -> i64 {
+            let mut acc: i64 = 0;
+            for i in 0..a.len() {
+                acc += a[i] * b[i];
+            }
+            return acc;
+        }
+    "#;
+    let opts = CompileOptions {
+        verify: false,
+        use_unchecked: true,
+        ..CompileOptions::default()
+    };
+    let artifact = compile_source(src, &opts).expect("unverified compile should succeed");
+    assert!(
+        !artifact.emitted_rust.contains("unsafe"),
+        "verify=false must emit zero unsafe blocks:\n{}",
+        artifact.emitted_rust
+    );
+    assert!(
+        !artifact.emitted_rust.contains("get_unchecked"),
+        "verify=false must not emit get_unchecked:\n{}",
+        artifact.emitted_rust
+    );
+    assert!(
+        artifact.emitted_rust.contains("buf[99]"),
+        "verify=false must emit checked indexing:\n{}",
+        artifact.emitted_rust
+    );
+    assert!(
+        artifact.emitted_rust.contains("a[i]") && artifact.emitted_rust.contains("b[i]"),
+        "verify=false must emit checked loop indexing:\n{}",
+        artifact.emitted_rust
+    );
+}

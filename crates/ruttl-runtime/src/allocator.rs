@@ -37,10 +37,11 @@ struct ArenaPage {
 }
 
 impl ArenaPage {
-    fn new(capacity: usize) -> Self {
-        let cap = round_up_to_cache_line(capacity);
-        let layout = Layout::from_size_align(cap, CACHE_LINE_ALIGN)
-            .expect("valid cache-line aligned layout");
+    fn new(capacity: usize, align: usize) -> Self {
+        let page_align = align.max(CACHE_LINE_ALIGN);
+        let cap = round_up_to_cache_line(capacity.max(page_align));
+        let layout =
+            Layout::from_size_align(cap, page_align).expect("valid aligned arena page layout");
         // SAFETY: `layout` has non-zero size and power-of-two alignment.
         let raw = unsafe { alloc(layout) };
         let ptr = NonNull::new(raw).expect("arena page allocation failed");
@@ -90,7 +91,7 @@ impl BumpArena {
     }
 
     pub fn with_page_size(page_size: usize) -> Self {
-        let first = ArenaPage::new(page_size);
+        let first = ArenaPage::new(page_size, CACHE_LINE_ALIGN);
         let ptr = first.start();
         let end = first.end();
         let page_size = first.capacity();
@@ -108,15 +109,16 @@ impl BumpArena {
     /// Allocates a mutable slice of `len` copies of `init` in the arena.
     #[inline(always)]
     pub fn alloc_slice_fill<T: Copy>(&mut self, len: usize, init: T) -> &mut [T] {
-        if len == 0 {
-            return &mut [];
-        }
-        if std::mem::size_of::<T>() == 0 {
-            // SAFETY: `T` is zero-sized, so `NonNull::dangling()` is valid and aligned for any `len`.
-            return unsafe { std::slice::from_raw_parts_mut(NonNull::dangling().as_ptr(), len) };
+        if len == 0 || std::mem::size_of::<T>() == 0 {
+            // SAFETY: For empty slices and zero-sized types, `NonNull::dangling()` is non-null,
+            // properly aligned for `T`, and valid for `len` elements without reading/writing memory.
+            return unsafe {
+                std::slice::from_raw_parts_mut(NonNull::<T>::dangling().as_ptr(), len)
+            };
         }
         let ptr = self.alloc_typed::<T>(len);
         // SAFETY: `ptr` is valid for writes of `len` elements of `T` and properly aligned.
+        // Initializing through `MaybeUninit<T>` avoids creating `&mut [T]` over uninitialized memory.
         unsafe {
             let uninit =
                 std::slice::from_raw_parts_mut(ptr.cast::<std::mem::MaybeUninit<T>>(), len);
@@ -129,15 +131,15 @@ impl BumpArena {
     #[inline(always)]
     pub fn alloc_slice_copy<T: Copy>(&mut self, src: &[T]) -> &mut [T] {
         let len = src.len();
-        if len == 0 {
-            return &mut [];
-        }
-        if std::mem::size_of::<T>() == 0 {
-            // SAFETY: `T` is zero-sized, so `NonNull::dangling()` is valid and aligned for any `len`.
-            return unsafe { std::slice::from_raw_parts_mut(NonNull::dangling().as_ptr(), len) };
+        if len == 0 || std::mem::size_of::<T>() == 0 {
+            // SAFETY: For empty slices and zero-sized types, `NonNull::dangling()` is non-null,
+            // properly aligned for `T`, and valid for `len` elements without reading/writing memory.
+            return unsafe {
+                std::slice::from_raw_parts_mut(NonNull::<T>::dangling().as_ptr(), len)
+            };
         }
         let ptr = self.alloc_typed::<T>(len);
-        // SAFETY: `ptr` is non-overlapping with `src`, aligned for `T`, and sized for `len` elements.
+        // SAFETY: `ptr` is properly aligned for `T`, non-overlapping with `src`, and sized for `len` elements.
         unsafe {
             std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, len);
             std::slice::from_raw_parts_mut(ptr, len)
@@ -201,6 +203,7 @@ impl BumpArena {
         let size = elem_size
             .checked_mul(len)
             .expect("allocation size overflow");
+        Layout::from_size_align(size, align).expect("allocation size overflow");
         let rounded_size = size
             .checked_add(MIN_ALLOC_ALIGN - 1)
             .map(|v| v & !(MIN_ALLOC_ALIGN - 1))
@@ -227,27 +230,21 @@ impl BumpArena {
                 }
             }
         }
-
-        let required = rounded_size
-            .checked_add(align)
-            .expect("allocation size overflow");
-        let new_cap = self.page_size.max(required);
-        let page = ArenaPage::new(new_cap);
+        let page_align = align.max(CACHE_LINE_ALIGN);
+        let new_cap = self.page_size.max(rounded_size);
+        let page = ArenaPage::new(new_cap, page_align);
         let start = page.start();
         let end = page.end();
-        let pad = align_padding(start as usize, align);
-        let total = pad + rounded_size;
-        debug_assert!(total <= page.capacity());
-        // SAFETY: `page.capacity() >= rounded_size + align` and `pad < align`, so `pad <= total <= page.capacity()`.
-        let p = unsafe { start.add(pad) };
-        // SAFETY: `total` is 8-byte aligned and `total <= page.capacity()`.
-        self.ptr = unsafe { start.add(total) };
+        debug_assert_eq!(start as usize % align, 0);
+        debug_assert!(rounded_size <= page.capacity());
+        // SAFETY: `page` is aligned to `page_align >= align` and `rounded_size <= page.capacity()`.
+        self.ptr = unsafe { start.add(rounded_size) };
         self.end = end;
         self.pages.push(page);
         self.current_page = self.pages.len() - 1;
         self.bytes_allocated += size;
         self.alloc_count += 1;
-        p
+        start
     }
 
     /// Resets the arena in O(1) without returning memory to the OS.
@@ -325,5 +322,112 @@ impl<T> SlabPool<T> {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU8;
+
+    #[repr(align(256))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Align256 {
+        value: u64,
+    }
+
+    #[repr(align(256))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Align256Zst;
+
+    #[test]
+    fn over_aligned_allocations_are_aligned_for_fill_and_copy() {
+        let mut arena = BumpArena::with_page_size(256);
+
+        // Misalign the current offset inside the first page before over-aligned requests.
+        let prefix = arena.alloc_slice_fill(3, 0xABu8);
+        assert_eq!(prefix, &[0xAB, 0xAB, 0xAB]);
+
+        let filled = arena.alloc_slice_fill(4, Align256 { value: 77 });
+        assert_eq!(filled.as_ptr() as usize % 256, 0);
+        assert_eq!(filled.len(), 4);
+        assert!(filled.iter().all(|v| v.value == 77));
+
+        let src = [
+            Align256 { value: 1 },
+            Align256 { value: 2 },
+            Align256 { value: 3 },
+        ];
+        let copied = arena.alloc_slice_copy(&src);
+        assert_eq!(copied.as_ptr() as usize % 256, 0);
+        assert_eq!(copied, &src);
+
+        let pages_before_reset = arena.stats().pages_allocated;
+        arena.reset();
+        assert_eq!(arena.stats().bytes_allocated, 0);
+        assert_eq!(arena.stats().alloc_count, 0);
+
+        let reused = arena.alloc_slice_fill(2, Align256 { value: 99 });
+        assert_eq!(reused.as_ptr() as usize % 256, 0);
+        assert!(reused.iter().all(|v| v.value == 99));
+        assert_eq!(arena.stats().pages_allocated, pages_before_reset);
+    }
+
+    #[test]
+    fn over_aligned_zst_and_empty_slices_do_not_touch_arena_bytes() {
+        let mut arena = BumpArena::with_page_size(128);
+
+        let empty_aligned: &mut [Align256] = arena.alloc_slice_fill(0, Align256 { value: 1 });
+        assert!(empty_aligned.is_empty());
+        assert_eq!(empty_aligned.as_ptr() as usize % 256, 0);
+
+        let empty_copy: &mut [Align256] = arena.alloc_slice_copy(&[]);
+        assert!(empty_copy.is_empty());
+        assert_eq!(empty_copy.as_ptr() as usize % 256, 0);
+
+        let zst_fill = arena.alloc_slice_fill(16, Align256Zst);
+        assert_eq!(zst_fill.len(), 16);
+        assert_eq!(zst_fill.as_ptr() as usize % 256, 0);
+
+        let zst_src = [Align256Zst; 8];
+        let zst_copy = arena.alloc_slice_copy(&zst_src);
+        assert_eq!(zst_copy.len(), 8);
+        assert_eq!(zst_copy.as_ptr() as usize % 256, 0);
+
+        assert_eq!(arena.stats().bytes_allocated, 0);
+        assert_eq!(arena.stats().alloc_count, 0);
+    }
+
+    #[test]
+    fn strict_validity_types_initialize_before_slice_creation() {
+        let mut arena = BumpArena::with_page_size(128);
+
+        // Poison the page with invalid bit patterns for `bool` (0xFF) and `NonZeroU8` (0x00).
+        let _ = arena.alloc_slice_fill(64, 0xFFu8);
+        arena.reset();
+        let bools = arena.alloc_slice_fill(64, true);
+        assert!(bools.iter().all(|&b| b));
+
+        arena.reset();
+        let _ = arena.alloc_slice_fill(64, 0x00u8);
+        arena.reset();
+        let nz = NonZeroU8::new(42).expect("non-zero");
+        let nonzeros = arena.alloc_slice_fill(64, nz);
+        assert!(nonzeros.iter().all(|&v| v == nz));
+
+        let nz_src = [
+            NonZeroU8::new(1).expect("non-zero"),
+            NonZeroU8::new(2).expect("non-zero"),
+            NonZeroU8::new(3).expect("non-zero"),
+        ];
+        let nz_copy = arena.alloc_slice_copy(&nz_src);
+        assert_eq!(nz_copy, &nz_src);
+    }
+
+    #[test]
+    #[should_panic(expected = "allocation size overflow")]
+    fn alloc_slice_fill_panics_on_layout_overflow() {
+        let mut arena = BumpArena::with_page_size(128);
+        let _ = arena.alloc_slice_fill(usize::MAX, 1u64);
     }
 }

@@ -89,6 +89,16 @@ fn property_simd_kernels_exact_across_edge_lengths() {
 
 #[test]
 fn property_arena_and_slab_pool_stress() {
+    use std::num::NonZeroU8;
+
+    #[repr(align(256))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Align256(u64);
+
+    #[repr(align(256))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Align256Zst;
+
     let mut rng = DeterministicRng::new(0xdead_beef_cafe);
     let mut arena = BumpArena::with_page_size(512);
 
@@ -100,6 +110,48 @@ fn property_arena_and_slab_pool_stress() {
             let slice = arena.alloc_slice_fill(len, val);
             assert_eq!(slice.len(), len);
             assert!(slice.iter().all(|&x| x == val));
+
+            let src_u64: Vec<u64> = (0..len).map(|i| val.wrapping_add(i as u64)).collect();
+            let copied = arena.alloc_slice_copy(&src_u64);
+            assert_eq!(copied, src_u64.as_slice());
+
+            let aligned_len = rng.next_usize(5);
+            let aligned_fill = arena.alloc_slice_fill(aligned_len, Align256(val));
+            assert_eq!(aligned_fill.as_ptr() as usize % 256, 0);
+            assert_eq!(aligned_fill.len(), aligned_len);
+            assert!(aligned_fill.iter().all(|&x| x == Align256(val)));
+
+            let aligned_src: Vec<Align256> = (0..aligned_len)
+                .map(|i| Align256(val.wrapping_add(i as u64)))
+                .collect();
+            let aligned_copy = arena.alloc_slice_copy(&aligned_src);
+            assert_eq!(aligned_copy.as_ptr() as usize % 256, 0);
+            assert_eq!(aligned_copy, aligned_src.as_slice());
+
+            let zst_fill = arena.alloc_slice_fill(len, Align256Zst);
+            assert_eq!(zst_fill.as_ptr() as usize % 256, 0);
+            assert_eq!(zst_fill.len(), len);
+
+            let zst_src = vec![Align256Zst; len];
+            let zst_copy = arena.alloc_slice_copy(&zst_src);
+            assert_eq!(zst_copy.as_ptr() as usize % 256, 0);
+            assert_eq!(zst_copy.len(), len);
+
+            let flag = (round + k) % 2 == 0;
+            let bools = arena.alloc_slice_fill(len, flag);
+            assert_eq!(bools.len(), len);
+            assert!(bools.iter().all(|&b| b == flag));
+
+            let nz_val = NonZeroU8::new(((round + k) % 255 + 1) as u8).expect("non-zero");
+            let nonzeros = arena.alloc_slice_fill(len, nz_val);
+            assert_eq!(nonzeros.len(), len);
+            assert!(nonzeros.iter().all(|&v| v == nz_val));
+
+            let nz_copy_src: Vec<NonZeroU8> = (0..len)
+                .map(|i| NonZeroU8::new(((i % 255) + 1) as u8).expect("non-zero"))
+                .collect();
+            let nz_copied = arena.alloc_slice_copy(&nz_copy_src);
+            assert_eq!(nz_copied, nz_copy_src.as_slice());
         }
     }
 
