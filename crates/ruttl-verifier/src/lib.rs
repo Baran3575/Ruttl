@@ -77,4 +77,38 @@ mod tests {
         assert!(kinds.contains(&VerificationKind::Totality));
         assert!(kinds.contains(&VerificationKind::Postcondition));
     }
+
+    #[test]
+    fn constraint_env_invalidate_and_join_are_sound() {
+        let mut left = ConstraintEnv::default();
+        left.add_equal_len("a", "b");
+        left.add_equal_len("b", "c");
+        left.set_interval("i", Interval::at_least(0));
+        left.assert_var_lt_slice_len("i", "a");
+        left.set_interval("res", Interval::exact(1));
+        left.min_slice_len.insert("a".to_string(), 8);
+        left.min_slice_len.insert("d".to_string(), 4);
+
+        let mut right = left.clone();
+        right.invalidate_var("i");
+        assert!(!right.is_var_in_bounds("i", "a"));
+        assert_eq!(right.get_interval("i"), Interval::TOP);
+        right.set_interval("res", Interval::exact(-1));
+        right.min_slice_len.insert("a".to_string(), 2);
+        right.min_slice_len.remove("d");
+
+        let joined = left.join(&right);
+        assert!(!joined.is_var_in_bounds("i", "a"));
+        assert_eq!(joined.get_interval("i"), Interval::TOP);
+        assert_eq!(
+            joined.get_interval("res"),
+            Interval {
+                lo: Some(-1),
+                hi: Some(1)
+            }
+        );
+        assert_eq!(joined.min_slice_len.get("a"), Some(&2));
+        assert_eq!(joined.min_slice_len.get("d"), None);
+        assert!(joined.equal_lens.get("a").is_some_and(|s| s.contains("c")));
+    }
 }
