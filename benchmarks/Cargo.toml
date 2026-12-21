@@ -1,0 +1,13 @@
+[package]
+name = "ruttl-benchmarks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Runtime and compile-speed benchmark harness for Ruttl's 10x performance goal"
+
+[dependencies]
+ruttl-codegen = { path = "../crates/ruttl-codegen" }
+ruttl-runtime = { path = "../crates/ruttl-runtime" }
+
+[lints]
+workspace = true

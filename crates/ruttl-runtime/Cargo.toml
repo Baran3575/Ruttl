@@ -1,0 +1,9 @@
+[package]
+name = "ruttl-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "High-performance runtime primitives, slab/arena allocators, verified collections, and SIMD kernels for Ruttl"
+
+[lints]
+workspace = true

@@ -1,0 +1,269 @@
+use std::collections::{HashMap, HashSet};
+
+use ruttl_frontend::ast::{BinOp, Expr, ExprKind};
+
+/// Closed integer interval `[lo, hi]` with `None` representing +/- infinity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Interval {
+    pub lo: Option<i64>,
+    pub hi: Option<i64>,
+}
+
+impl Interval {
+    pub const TOP: Self = Self { lo: None, hi: None };
+
+    pub const fn exact(v: i64) -> Self {
+        Self {
+            lo: Some(v),
+            hi: Some(v),
+        }
+    }
+
+    pub const fn at_least(lo: i64) -> Self {
+        Self {
+            lo: Some(lo),
+            hi: None,
+        }
+    }
+
+    pub fn join(self, other: Self) -> Self {
+        let lo = match (self.lo, other.lo) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            _ => None,
+        };
+        let hi = match (self.hi, other.hi) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            _ => None,
+        };
+        Self { lo, hi }
+    }
+
+    pub fn interval_add(self, other: Self) -> Self {
+        let lo = self.lo.zip(other.lo).and_then(|(a, b)| a.checked_add(b));
+        let hi = self.hi.zip(other.hi).and_then(|(a, b)| a.checked_add(b));
+        Self { lo, hi }
+    }
+
+    pub fn interval_sub(self, other: Self) -> Self {
+        let lo = self.lo.zip(other.hi).and_then(|(a, b)| a.checked_sub(b));
+        let hi = self.hi.zip(other.lo).and_then(|(a, b)| a.checked_sub(b));
+        Self { lo, hi }
+    }
+
+    pub fn interval_mul(self, other: Self) -> Self {
+        match (self.lo, self.hi, other.lo, other.hi) {
+            (Some(a1), Some(a2), Some(b1), Some(b2)) => {
+                let candidates = [
+                    a1.checked_mul(b1),
+                    a1.checked_mul(b2),
+                    a2.checked_mul(b1),
+                    a2.checked_mul(b2),
+                ];
+                if candidates.iter().all(Option::is_some) {
+                    let vals: Vec<i64> = candidates.into_iter().flatten().collect();
+                    return Self {
+                        lo: vals.iter().copied().min(),
+                        hi: vals.iter().copied().max(),
+                    };
+                }
+                Self::TOP
+            }
+            (Some(a1), _, Some(b1), _) if a1 >= 0 && b1 >= 0 => Self::at_least(0),
+            _ => Self::TOP,
+        }
+    }
+
+    pub fn is_ge_const(self, k: i64) -> bool {
+        self.lo.is_some_and(|lo| lo >= k)
+    }
+
+    pub fn is_gt_const(self, k: i64) -> bool {
+        self.lo.is_some_and(|lo| lo > k)
+    }
+
+    pub fn is_le_const(self, k: i64) -> bool {
+        self.hi.is_some_and(|hi| hi <= k)
+    }
+
+    pub fn is_lt_const(self, k: i64) -> bool {
+        self.hi.is_some_and(|hi| hi < k)
+    }
+
+    pub fn is_eq_const(self, k: i64) -> bool {
+        self.lo == Some(k) && self.hi == Some(k)
+    }
+}
+
+/// Relational + interval constraint environment used by the static verifier.
+#[derive(Debug, Clone, Default)]
+pub struct ConstraintEnv {
+    pub intervals: HashMap<String, Interval>,
+    /// Slices proven to have equal length.
+    pub equal_lens: HashMap<String, HashSet<String>>,
+    /// Variables proven to satisfy `0 <= var < slice.len()`.
+    pub lt_slice_len: HashMap<String, HashSet<String>>,
+    /// Proven minimum length of a slice (`slice.len() >= k`).
+    pub min_slice_len: HashMap<String, i64>,
+}
+
+impl ConstraintEnv {
+    pub fn set_interval(&mut self, var: impl Into<String>, iv: Interval) {
+        self.intervals.insert(var.into(), iv);
+    }
+
+    pub fn get_interval(&self, var: &str) -> Interval {
+        self.intervals.get(var).copied().unwrap_or(Interval::TOP)
+    }
+
+    pub fn add_equal_len(&mut self, a: &str, b: &str) {
+        let mut group = HashSet::new();
+        group.insert(a.to_string());
+        group.insert(b.to_string());
+        if let Some(ex) = self.equal_lens.get(a) {
+            group.extend(ex.iter().cloned());
+        }
+        if let Some(ex) = self.equal_lens.get(b) {
+            group.extend(ex.iter().cloned());
+        }
+        for s in &group {
+            self.equal_lens.insert(s.clone(), group.clone());
+        }
+    }
+
+    pub fn assert_var_lt_slice_len(&mut self, var: &str, slice: &str) {
+        let mut targets = HashSet::new();
+        targets.insert(slice.to_string());
+        if let Some(eqs) = self.equal_lens.get(slice) {
+            targets.extend(eqs.iter().cloned());
+        }
+        self.lt_slice_len
+            .entry(var.to_string())
+            .or_default()
+            .extend(targets);
+    }
+
+    pub fn assume_expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Binary {
+                op: BinOp::And,
+                lhs,
+                rhs,
+            } => {
+                self.assume_expr(lhs);
+                self.assume_expr(rhs);
+            }
+            ExprKind::Binary {
+                op: BinOp::Eq,
+                lhs,
+                rhs,
+            } => {
+                if let (Some(a), Some(b)) = (slice_len_target(lhs), slice_len_target(rhs)) {
+                    self.add_equal_len(&a, &b);
+                } else if let (ExprKind::Ident(v), ExprKind::IntLit(k)) = (&lhs.kind, &rhs.kind) {
+                    self.set_interval(v.clone(), Interval::exact(*k));
+                }
+            }
+            ExprKind::Binary {
+                op: BinOp::Lt,
+                lhs,
+                rhs,
+            } => {
+                if let (ExprKind::Ident(v), Some(slice)) = (&lhs.kind, slice_len_target(rhs)) {
+                    self.assert_var_lt_slice_len(v, &slice);
+                    // Non-negative index assumption for unsigned usize params
+                    let cur = self.get_interval(v);
+                    self.set_interval(
+                        v.clone(),
+                        Interval {
+                            lo: Some(cur.lo.map_or(0, |l| l.max(0))),
+                            hi: cur.hi,
+                        },
+                    );
+                } else if let (ExprKind::Ident(v), ExprKind::IntLit(k)) = (&lhs.kind, &rhs.kind) {
+                    let cur = self.get_interval(v);
+                    let hi = k.saturating_sub(1);
+                    self.set_interval(
+                        v.clone(),
+                        Interval {
+                            lo: cur.lo,
+                            hi: Some(cur.hi.map_or(hi, |h| h.min(hi))),
+                        },
+                    );
+                }
+            }
+            ExprKind::Binary {
+                op: BinOp::Ge,
+                lhs,
+                rhs,
+            } => {
+                if let (Some(slice), ExprKind::IntLit(k)) = (slice_len_target(lhs), &rhs.kind) {
+                    let e = self.min_slice_len.entry(slice).or_insert(0);
+                    *e = (*e).max(*k);
+                } else if let (ExprKind::Ident(v), ExprKind::IntLit(k)) = (&lhs.kind, &rhs.kind) {
+                    let cur = self.get_interval(v);
+                    self.set_interval(
+                        v.clone(),
+                        Interval {
+                            lo: Some(cur.lo.map_or(*k, |l| l.max(*k))),
+                            hi: cur.hi,
+                        },
+                    );
+                }
+            }
+            ExprKind::Binary {
+                op: BinOp::Gt,
+                lhs,
+                rhs,
+            } => {
+                if let (Some(slice), ExprKind::IntLit(k)) = (slice_len_target(lhs), &rhs.kind) {
+                    let e = self.min_slice_len.entry(slice).or_insert(0);
+                    *e = (*e).max(k.saturating_add(1));
+                } else if let (ExprKind::Ident(v), ExprKind::IntLit(k)) = (&lhs.kind, &rhs.kind) {
+                    let cur = self.get_interval(v);
+                    let lo = k.saturating_add(1);
+                    self.set_interval(
+                        v.clone(),
+                        Interval {
+                            lo: Some(cur.lo.map_or(lo, |l| l.max(lo))),
+                            hi: cur.hi,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn is_var_in_bounds(&self, var: &str, slice: &str) -> bool {
+        let non_neg = self.get_interval(var).lo.is_some_and(|lo| lo >= 0);
+        let lt_len = self
+            .lt_slice_len
+            .get(var)
+            .is_some_and(|set| set.contains(slice));
+        non_neg && lt_len
+    }
+
+    pub fn is_const_in_bounds(&self, idx: i64, slice: &str) -> bool {
+        idx >= 0
+            && self
+                .min_slice_len
+                .get(slice)
+                .is_some_and(|&min_len| idx < min_len)
+    }
+}
+
+pub fn slice_len_target(expr: &Expr) -> Option<String> {
+    if let ExprKind::MethodCall {
+        receiver,
+        method,
+        args,
+    } = &expr.kind
+    {
+        if method == "len" && args.is_empty() {
+            if let ExprKind::Ident(name) = &receiver.kind {
+                return Some(name.clone());
+            }
+        }
+    }
+    None
+}

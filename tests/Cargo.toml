@@ -1,0 +1,28 @@
+[package]
+name = "ruttl-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Differential compatibility, verifier soundness, and property/fuzz reliability test suites for Ruttl"
+
+[dev-dependencies]
+ruttl-codegen = { path = "../crates/ruttl-codegen" }
+ruttl-frontend = { path = "../crates/ruttl-frontend" }
+ruttl-mir = { path = "../crates/ruttl-mir" }
+ruttl-runtime = { path = "../crates/ruttl-runtime" }
+ruttl-verifier = { path = "../crates/ruttl-verifier" }
+
+[[test]]
+name = "differential_compat"
+path = "differential_compat.rs"
+
+[[test]]
+name = "verifier_soundness"
+path = "verifier_soundness.rs"
+
+[[test]]
+name = "reliability_fuzz"
+path = "reliability_fuzz.rs"
+
+[lints]
+workspace = true

@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-test-bench:
+    name: Format, Clippy, Test & Benchmark Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check upstream Rust compatibility
+        run: ./scripts/sync-upstream.sh --check
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo test --workspace
+
+      - name: Run CLI verification & differential compatibility smoke check
+        run: |
+          cargo run -p ruttl-cli -- check benchmarks/kernels/dot_product.ruttl
+          cargo run -p ruttl-cli -- verify benchmarks/kernels/dot_product.ruttl --json
+          cargo run -p ruttl-cli -- compat --json
+
+      - name: Run benchmark smoke check
+        run: cargo run --release -p ruttl-cli -- bench --iterations 50 --json

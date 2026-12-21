@@ -1,0 +1,450 @@
+use crate::diagnostics::{Diagnostic, Span};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenKind {
+    // Keywords
+    Fn,
+    Let,
+    Mut,
+    If,
+    Else,
+    While,
+    For,
+    In,
+    Return,
+    Pub,
+    True,
+    False,
+    As,
+    Const,
+    // Literals & Identifiers
+    Ident(String),
+    IntLit(i64),
+    FloatLit(f64),
+    StrLit(String),
+    // Delimiters
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    // Punctuation & Operators
+    Hash,
+    Comma,
+    Semi,
+    Colon,
+    ColonColon,
+    Dot,
+    DotDot,
+    DotDotEq,
+    Arrow,
+    Amp,
+    AmpAmp,
+    Pipe,
+    PipePipe,
+    Bang,
+    Eq,
+    EqEq,
+    BangEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    Plus,
+    PlusEq,
+    Minus,
+    MinusEq,
+    Star,
+    StarEq,
+    Slash,
+    SlashEq,
+    Percent,
+    Caret,
+    Eof,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+pub struct Lexer<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Lexer<'a> {
+    pub fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    pub fn tokenize(mut self) -> Result<Vec<Token>, Diagnostic> {
+        let mut tokens = Vec::new();
+        loop {
+            self.skip_whitespace_and_comments()?;
+            let start = self.pos;
+            let Some(b) = self.peek() else {
+                tokens.push(Token {
+                    kind: TokenKind::Eof,
+                    span: Span::new(start, start),
+                });
+                break;
+            };
+
+            let kind = match b {
+                b'(' => {
+                    self.pos += 1;
+                    TokenKind::LParen
+                }
+                b')' => {
+                    self.pos += 1;
+                    TokenKind::RParen
+                }
+                b'{' => {
+                    self.pos += 1;
+                    TokenKind::LBrace
+                }
+                b'}' => {
+                    self.pos += 1;
+                    TokenKind::RBrace
+                }
+                b'[' => {
+                    self.pos += 1;
+                    TokenKind::LBracket
+                }
+                b']' => {
+                    self.pos += 1;
+                    TokenKind::RBracket
+                }
+                b'#' => {
+                    self.pos += 1;
+                    TokenKind::Hash
+                }
+                b',' => {
+                    self.pos += 1;
+                    TokenKind::Comma
+                }
+                b';' => {
+                    self.pos += 1;
+                    TokenKind::Semi
+                }
+                b'%' => {
+                    self.pos += 1;
+                    TokenKind::Percent
+                }
+                b'^' => {
+                    self.pos += 1;
+                    TokenKind::Caret
+                }
+                b':' => {
+                    self.pos += 1;
+                    if self.peek() == Some(b':') {
+                        self.pos += 1;
+                        TokenKind::ColonColon
+                    } else {
+                        TokenKind::Colon
+                    }
+                }
+                b'.' => {
+                    self.pos += 1;
+                    if self.peek() == Some(b'.') {
+                        self.pos += 1;
+                        if self.peek() == Some(b'=') {
+                            self.pos += 1;
+                            TokenKind::DotDotEq
+                        } else {
+                            TokenKind::DotDot
+                        }
+                    } else {
+                        TokenKind::Dot
+                    }
+                }
+                b'&' => {
+                    self.pos += 1;
+                    if self.peek() == Some(b'&') {
+                        self.pos += 1;
+                        TokenKind::AmpAmp
+                    } else {
+                        TokenKind::Amp
+                    }
+                }
+                b'|' => {
+                    self.pos += 1;
+                    if self.peek() == Some(b'|') {
+                        self.pos += 1;
+                        TokenKind::PipePipe
+                    } else {
+                        TokenKind::Pipe
+                    }
+                }
+                b'!' => {
+                    self.pos += 1;
+                    if self.peek() == Some(b'=') {
+                        self.pos += 1;
+                        TokenKind::BangEq
+                    } else {
+                        TokenKind::Bang
+                    }
+                }
+                b'=' => {
+                    self.pos += 1;
+                    if self.peek() == Some(b'=') {
+                        self.pos += 1;
+                        TokenKind::EqEq
+                    } else {
+                        TokenKind::Eq
+                    }
+                }
+                b'<' => {
+                    self.pos += 1;
+                    if self.peek() == Some(b'=') {
+                        self.pos += 1;
+                        TokenKind::LtEq
+                    } else {
+                        TokenKind::Lt
+                    }
+                }
+                b'>' => {
+                    self.pos += 1;
+                    if self.peek() == Some(b'=') {
+                        self.pos += 1;
+                        TokenKind::GtEq
+                    } else {
+                        TokenKind::Gt
+                    }
+                }
+                b'+' => {
+                    self.pos += 1;
+                    if self.peek() == Some(b'=') {
+                        self.pos += 1;
+                        TokenKind::PlusEq
+                    } else {
+                        TokenKind::Plus
+                    }
+                }
+                b'-' => {
+                    self.pos += 1;
+                    if self.peek() == Some(b'>') {
+                        self.pos += 1;
+                        TokenKind::Arrow
+                    } else if self.peek() == Some(b'=') {
+                        self.pos += 1;
+                        TokenKind::MinusEq
+                    } else {
+                        TokenKind::Minus
+                    }
+                }
+                b'*' => {
+                    self.pos += 1;
+                    if self.peek() == Some(b'=') {
+                        self.pos += 1;
+                        TokenKind::StarEq
+                    } else {
+                        TokenKind::Star
+                    }
+                }
+                b'/' => {
+                    self.pos += 1;
+                    if self.peek() == Some(b'=') {
+                        self.pos += 1;
+                        TokenKind::SlashEq
+                    } else {
+                        TokenKind::Slash
+                    }
+                }
+                b'"' => self.lex_string()?,
+                b'0'..=b'9' => self.lex_number()?,
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.lex_ident_or_keyword(),
+                other => {
+                    return Err(Diagnostic::error(
+                        format!("unexpected character '{}'", other as char),
+                        Span::new(start, self.pos + 1),
+                    ));
+                }
+            };
+
+            tokens.push(Token {
+                kind,
+                span: Span::new(start, self.pos),
+            });
+        }
+        Ok(tokens)
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn peek_next(&self) -> Option<u8> {
+        self.bytes.get(self.pos + 1).copied()
+    }
+
+    fn skip_whitespace_and_comments(&mut self) -> Result<(), Diagnostic> {
+        loop {
+            while let Some(b) = self.peek() {
+                if b.is_ascii_whitespace() {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+
+            if self.peek() == Some(b'/') && self.peek_next() == Some(b'/') {
+                self.pos += 2;
+                while let Some(b) = self.peek() {
+                    self.pos += 1;
+                    if b == b'\n' {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            if self.peek() == Some(b'/') && self.peek_next() == Some(b'*') {
+                let start = self.pos;
+                self.pos += 2;
+                let mut depth = 1usize;
+                while depth > 0 {
+                    match (self.peek(), self.peek_next()) {
+                        (Some(b'/'), Some(b'*')) => {
+                            self.pos += 2;
+                            depth += 1;
+                        }
+                        (Some(b'*'), Some(b'/')) => {
+                            self.pos += 2;
+                            depth -= 1;
+                        }
+                        (Some(_), _) => self.pos += 1,
+                        (None, _) => {
+                            return Err(Diagnostic::error(
+                                "unterminated block comment",
+                                Span::new(start, self.pos),
+                            ));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            break;
+        }
+        Ok(())
+    }
+
+    fn lex_string(&mut self) -> Result<TokenKind, Diagnostic> {
+        let start = self.pos;
+        self.pos += 1; // opening quote
+        let mut out = String::new();
+        while let Some(b) = self.peek() {
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(TokenKind::StrLit(out)),
+                b'\\' => {
+                    let Some(esc) = self.peek() else {
+                        return Err(Diagnostic::error(
+                            "unterminated escape sequence in string literal",
+                            Span::new(start, self.pos),
+                        ));
+                    };
+                    self.pos += 1;
+                    match esc {
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'\\' => out.push('\\'),
+                        b'"' => out.push('"'),
+                        other => out.push(other as char),
+                    }
+                }
+                other => out.push(other as char),
+            }
+        }
+        Err(Diagnostic::error(
+            "unterminated string literal",
+            Span::new(start, self.pos),
+        ))
+    }
+
+    fn lex_number(&mut self) -> Result<TokenKind, Diagnostic> {
+        let start = self.pos;
+        let mut is_float = false;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() || b == b'_' {
+                self.pos += 1;
+            } else if b == b'.' && self.peek_next().is_some_and(|n| n.is_ascii_digit()) {
+                is_float = true;
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        // Optional type suffix like i64, usize, f64
+        let num_end = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+
+        let cleaned: String = self.src[start..num_end]
+            .chars()
+            .filter(|&c| c != '_')
+            .collect();
+
+        if is_float {
+            let val = cleaned.parse::<f64>().map_err(|_| {
+                Diagnostic::error(
+                    format!("invalid float literal '{cleaned}'"),
+                    Span::new(start, self.pos),
+                )
+            })?;
+            Ok(TokenKind::FloatLit(val))
+        } else {
+            let val = cleaned.parse::<i64>().map_err(|_| {
+                Diagnostic::error(
+                    format!("invalid integer literal '{cleaned}'"),
+                    Span::new(start, self.pos),
+                )
+            })?;
+            Ok(TokenKind::IntLit(val))
+        }
+    }
+
+    fn lex_ident_or_keyword(&mut self) -> TokenKind {
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let text = &self.src[start..self.pos];
+        match text {
+            "fn" => TokenKind::Fn,
+            "let" => TokenKind::Let,
+            "mut" => TokenKind::Mut,
+            "if" => TokenKind::If,
+            "else" => TokenKind::Else,
+            "while" => TokenKind::While,
+            "for" => TokenKind::For,
+            "in" => TokenKind::In,
+            "return" => TokenKind::Return,
+            "pub" => TokenKind::Pub,
+            "true" => TokenKind::True,
+            "false" => TokenKind::False,
+            "as" => TokenKind::As,
+            "const" => TokenKind::Const,
+            _ => TokenKind::Ident(text.to_string()),
+        }
+    }
+}

@@ -1,0 +1,620 @@
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+use ruttl_frontend::ast::{BinOp, Contract, ContractKind, Expr, ExprKind};
+
+use crate::ir::{LoopBound, MirFunction, MirProgram, MirStmt, Operand, Rvalue, SimdKind, SimdPlan};
+
+#[derive(Debug, Clone, Copy)]
+pub struct OptConfig {
+    pub opt_level: u8,
+    pub enable_bce: bool,
+    pub enable_algebraic: bool,
+    pub enable_simd: bool,
+    pub enable_dce: bool,
+}
+
+impl OptConfig {
+    pub fn for_level(opt_level: u8) -> Self {
+        Self {
+            opt_level,
+            enable_bce: opt_level >= 1,
+            enable_algebraic: opt_level >= 1,
+            enable_simd: opt_level >= 2,
+            enable_dce: opt_level >= 1,
+        }
+    }
+}
+
+impl Default for OptConfig {
+    fn default() -> Self {
+        Self::for_level(3)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OptStats {
+    pub bounds_checks_total: usize,
+    pub bounds_checks_eliminated: usize,
+    pub constants_folded: usize,
+    pub algebraic_simplifications: usize,
+    pub loops_vectorized: usize,
+    pub dead_stmts_removed: usize,
+    pub duration_us: u128,
+}
+
+/// Runs the Ruttl MIR optimization pipeline over a program and returns telemetry.
+pub fn optimize_program(program: &mut MirProgram, config: OptConfig) -> OptStats {
+    let start = Instant::now();
+    let mut stats = OptStats::default();
+
+    for func in &mut program.functions {
+        if config.enable_algebraic {
+            simplify_stmts(&mut func.body, &mut stats);
+        }
+        if config.enable_bce {
+            let mut env = BoundsEnv::from_contracts(&func.contracts);
+            eliminate_bounds_checks(&mut func.body, &mut env, &mut stats);
+        } else {
+            count_bounds_checks(&func.body, &mut stats);
+        }
+        if config.enable_simd {
+            plan_simd_loops(&mut func.body, &mut stats);
+        }
+        if config.enable_dce {
+            eliminate_dead_code(func, &mut stats);
+        }
+    }
+
+    stats.duration_us = start.elapsed().as_micros();
+    stats
+}
+
+fn count_bounds_checks(stmts: &[MirStmt], stats: &mut OptStats) {
+    for stmt in stmts {
+        match stmt {
+            MirStmt::BoundsCheck { .. } => stats.bounds_checks_total += 1,
+            MirStmt::ForLoop { body, .. } | MirStmt::WhileLoop { body, .. } => {
+                count_bounds_checks(body, stats);
+            }
+            MirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                count_bounds_checks(then_body, stats);
+                count_bounds_checks(else_body, stats);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn simplify_stmts(stmts: &mut [MirStmt], stats: &mut OptStats) {
+    for stmt in stmts {
+        match stmt {
+            MirStmt::Let { rvalue, .. } | MirStmt::Assign { rvalue, .. } => {
+                simplify_rvalue(rvalue, stats);
+            }
+            MirStmt::ForLoop { body, .. } => {
+                simplify_stmts(body, stats);
+            }
+            MirStmt::WhileLoop { cond, body } => {
+                simplify_rvalue(cond, stats);
+                simplify_stmts(body, stats);
+            }
+            MirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                simplify_rvalue(cond, stats);
+                simplify_stmts(then_body, stats);
+                simplify_stmts(else_body, stats);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn simplify_rvalue(rv: &mut Rvalue, stats: &mut OptStats) {
+    let replacement = match rv {
+        Rvalue::Binary { op, lhs, rhs } => match (op, lhs, rhs) {
+            // Constant folding on integers
+            (BinOp::Add, Operand::ConstInt(a), Operand::ConstInt(b)) => {
+                stats.constants_folded += 1;
+                Some(Rvalue::Use(Operand::ConstInt(a.wrapping_add(*b))))
+            }
+            (BinOp::Sub, Operand::ConstInt(a), Operand::ConstInt(b)) => {
+                stats.constants_folded += 1;
+                Some(Rvalue::Use(Operand::ConstInt(a.wrapping_sub(*b))))
+            }
+            (BinOp::Mul, Operand::ConstInt(a), Operand::ConstInt(b)) => {
+                stats.constants_folded += 1;
+                Some(Rvalue::Use(Operand::ConstInt(a.wrapping_mul(*b))))
+            }
+            (BinOp::Div, Operand::ConstInt(a), Operand::ConstInt(b)) if *b != 0 => {
+                stats.constants_folded += 1;
+                Some(Rvalue::Use(Operand::ConstInt(a.wrapping_div(*b))))
+            }
+            // Algebraic identities
+            (BinOp::Add, x, Operand::ConstInt(0)) | (BinOp::Add, Operand::ConstInt(0), x) => {
+                stats.algebraic_simplifications += 1;
+                Some(Rvalue::Use(x.clone()))
+            }
+            (BinOp::Sub, x, Operand::ConstInt(0)) => {
+                stats.algebraic_simplifications += 1;
+                Some(Rvalue::Use(x.clone()))
+            }
+            (BinOp::Mul, x, Operand::ConstInt(1)) | (BinOp::Mul, Operand::ConstInt(1), x) => {
+                stats.algebraic_simplifications += 1;
+                Some(Rvalue::Use(x.clone()))
+            }
+            (BinOp::Mul, _, Operand::ConstInt(0)) | (BinOp::Mul, Operand::ConstInt(0), _) => {
+                stats.algebraic_simplifications += 1;
+                Some(Rvalue::Use(Operand::ConstInt(0)))
+            }
+            (BinOp::Sub, Operand::Var(a), Operand::Var(b)) if a == b => {
+                stats.algebraic_simplifications += 1;
+                Some(Rvalue::Use(Operand::ConstInt(0)))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+
+    if let Some(new_rv) = replacement {
+        *rv = new_rv;
+    }
+}
+
+/// Relational bounds knowledge extracted from contracts and loop headers.
+#[derive(Debug, Clone, Default)]
+struct BoundsEnv {
+    /// Slices known to have equal lengths: slice -> set of equal-length slices
+    equal_lens: HashMap<String, HashSet<String>>,
+    /// Variables proven to satisfy `0 <= var < slice.len()`
+    in_bounds_vars: HashMap<String, HashSet<String>>,
+    /// Constant upper bounds on slice lengths: slice -> known minimum length
+    min_slice_len: HashMap<String, i64>,
+}
+
+impl BoundsEnv {
+    fn from_contracts(contracts: &[Contract]) -> Self {
+        let mut env = Self::default();
+        for c in contracts {
+            if let ContractKind::Requires(expr) = &c.kind {
+                env.absorb_predicate(expr);
+            }
+        }
+        env
+    }
+
+    fn absorb_predicate(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Binary {
+                op: BinOp::And,
+                lhs,
+                rhs,
+            } => {
+                self.absorb_predicate(lhs);
+                self.absorb_predicate(rhs);
+            }
+            ExprKind::Binary {
+                op: BinOp::Eq,
+                lhs,
+                rhs,
+            } => {
+                if let (Some(a), Some(b)) = (extract_slice_len(lhs), extract_slice_len(rhs)) {
+                    self.add_equal_len(&a, &b);
+                }
+            }
+            ExprKind::Binary {
+                op: BinOp::Lt,
+                lhs,
+                rhs,
+            } => {
+                if let (ExprKind::Ident(var), Some(slice)) = (&lhs.kind, extract_slice_len(rhs)) {
+                    self.mark_in_bounds(var, &slice);
+                }
+            }
+            ExprKind::Binary {
+                op: BinOp::Ge,
+                lhs,
+                rhs,
+            } => {
+                if let (Some(slice), ExprKind::IntLit(k)) = (extract_slice_len(lhs), &rhs.kind) {
+                    let entry = self.min_slice_len.entry(slice).or_insert(0);
+                    *entry = (*entry).max(*k);
+                }
+            }
+            ExprKind::Binary {
+                op: BinOp::Gt,
+                lhs,
+                rhs,
+            } => {
+                if let (Some(slice), ExprKind::IntLit(k)) = (extract_slice_len(lhs), &rhs.kind) {
+                    let entry = self.min_slice_len.entry(slice).or_insert(0);
+                    *entry = (*entry).max(k.saturating_add(1));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn add_equal_len(&mut self, a: &str, b: &str) {
+        let mut group: HashSet<String> = HashSet::new();
+        group.insert(a.to_string());
+        group.insert(b.to_string());
+        if let Some(existing) = self.equal_lens.get(a) {
+            group.extend(existing.iter().cloned());
+        }
+        if let Some(existing) = self.equal_lens.get(b) {
+            group.extend(existing.iter().cloned());
+        }
+        for s in &group {
+            self.equal_lens.insert(s.clone(), group.clone());
+        }
+    }
+
+    fn mark_in_bounds(&mut self, var: &str, slice: &str) {
+        let mut targets = HashSet::new();
+        targets.insert(slice.to_string());
+        if let Some(eqs) = self.equal_lens.get(slice) {
+            targets.extend(eqs.iter().cloned());
+        }
+        self.in_bounds_vars
+            .entry(var.to_string())
+            .or_default()
+            .extend(targets);
+    }
+
+    fn prove_in_bounds(&self, slice: &str, index: &Operand) -> Option<String> {
+        match index {
+            Operand::Var(var) => {
+                if let Some(slices) = self.in_bounds_vars.get(var) {
+                    if slices.contains(slice) {
+                        return Some(format!("0 <= {var} < {slice}.len()"));
+                    }
+                }
+                None
+            }
+            Operand::ConstInt(k) if *k >= 0 => {
+                if let Some(&min_len) = self.min_slice_len.get(slice) {
+                    if *k < min_len {
+                        return Some(format!("const {k} < {min_len} <= {slice}.len()"));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+fn extract_slice_len(expr: &Expr) -> Option<String> {
+    if let ExprKind::MethodCall {
+        receiver,
+        method,
+        args,
+    } = &expr.kind
+    {
+        if method == "len" && args.is_empty() {
+            if let ExprKind::Ident(name) = &receiver.kind {
+                return Some(name.clone());
+            }
+        }
+    }
+    None
+}
+
+fn eliminate_bounds_checks(stmts: &mut [MirStmt], env: &mut BoundsEnv, stats: &mut OptStats) {
+    let mut last_eliminated: Option<(String, Operand)> = None;
+
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            MirStmt::BoundsCheck {
+                slice,
+                index,
+                eliminated,
+                proof,
+                ..
+            } => {
+                stats.bounds_checks_total += 1;
+                if let Some(p) = env.prove_in_bounds(slice, index) {
+                    *eliminated = true;
+                    *proof = Some(p);
+                    stats.bounds_checks_eliminated += 1;
+                    last_eliminated = Some((slice.clone(), index.clone()));
+                } else {
+                    last_eliminated = None;
+                }
+            }
+            MirStmt::Let {
+                rvalue:
+                    Rvalue::IndexRead {
+                        slice,
+                        index,
+                        checked,
+                    },
+                ..
+            }
+            | MirStmt::Assign {
+                rvalue:
+                    Rvalue::IndexRead {
+                        slice,
+                        index,
+                        checked,
+                    },
+                ..
+            } => {
+                if env.prove_in_bounds(slice, index).is_some()
+                    || last_eliminated
+                        .as_ref()
+                        .is_some_and(|(s, i)| s == slice && i == index)
+                {
+                    *checked = false;
+                }
+            }
+            MirStmt::IndexWrite {
+                slice,
+                index,
+                checked,
+                ..
+            } => {
+                if env.prove_in_bounds(slice, index).is_some() {
+                    *checked = false;
+                }
+            }
+            MirStmt::ForLoop {
+                var,
+                start,
+                end,
+                inclusive,
+                body,
+                ..
+            } => {
+                let mut inner_env = env.clone();
+                if matches!(start, Operand::ConstInt(0)) && !*inclusive {
+                    if let LoopBound::SliceLen(slice_name) = end {
+                        inner_env.mark_in_bounds(var, slice_name);
+                    }
+                }
+                eliminate_bounds_checks(body, &mut inner_env, stats);
+            }
+            MirStmt::WhileLoop { body, .. } => {
+                let mut inner_env = env.clone();
+                eliminate_bounds_checks(body, &mut inner_env, stats);
+            }
+            MirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                let mut then_env = env.clone();
+                eliminate_bounds_checks(then_body, &mut then_env, stats);
+                let mut else_env = env.clone();
+                eliminate_bounds_checks(else_body, &mut else_env, stats);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn plan_simd_loops(stmts: &mut [MirStmt], stats: &mut OptStats) {
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            MirStmt::ForLoop {
+                var,
+                start,
+                end,
+                inclusive,
+                body,
+                simd_plan,
+            } => {
+                plan_simd_loops(body, stats);
+                if matches!(start, Operand::ConstInt(0))
+                    && !*inclusive
+                    && matches!(end, LoopBound::SliceLen(_))
+                {
+                    if let Some(plan) = analyze_loop_for_simd(var, body) {
+                        *simd_plan = Some(plan);
+                        stats.loops_vectorized += 1;
+                    }
+                }
+            }
+            MirStmt::WhileLoop { body, .. } => plan_simd_loops(body, stats),
+            MirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                plan_simd_loops(then_body, stats);
+                plan_simd_loops(else_body, stats);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn analyze_loop_for_simd(loop_var: &str, body: &[MirStmt]) -> Option<SimdPlan> {
+    let mut slices = Vec::new();
+    let mut has_unchecked_read = false;
+    let mut has_checked_access = false;
+    let mut has_mul = false;
+    let mut has_add = false;
+    let mut has_xor = false;
+    let mut has_write = false;
+
+    for stmt in body {
+        match stmt {
+            MirStmt::BoundsCheck { eliminated, .. } => {
+                if !eliminated {
+                    has_checked_access = true;
+                }
+            }
+            MirStmt::Let { rvalue, .. } | MirStmt::Assign { rvalue, .. } => match rvalue {
+                Rvalue::IndexRead {
+                    slice,
+                    index,
+                    checked,
+                } => {
+                    if *checked {
+                        has_checked_access = true;
+                    } else if matches!(index, Operand::Var(v) if v == loop_var) {
+                        has_unchecked_read = true;
+                        if !slices.contains(slice) {
+                            slices.push(slice.clone());
+                        }
+                    }
+                }
+                Rvalue::Binary { op, .. } => match op {
+                    BinOp::Mul => has_mul = true,
+                    BinOp::Add => has_add = true,
+                    BinOp::BitXor => has_xor = true,
+                    _ => {}
+                },
+                _ => {}
+            },
+            MirStmt::IndexWrite { checked, slice, .. } => {
+                if *checked {
+                    has_checked_access = true;
+                } else {
+                    has_write = true;
+                    if !slices.contains(slice) {
+                        slices.push(slice.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if has_checked_access || !has_unchecked_read {
+        return None;
+    }
+
+    let kind = if has_write {
+        SimdKind::ElementwiseMap
+    } else if has_mul && has_add && slices.len() >= 2 {
+        SimdKind::DotProduct
+    } else if has_xor {
+        SimdKind::XorFold
+    } else if has_add {
+        SimdKind::SumReduction
+    } else {
+        return None;
+    };
+
+    Some(SimdPlan {
+        kind,
+        vector_width: 4,
+        slices,
+    })
+}
+
+fn eliminate_dead_code(func: &mut MirFunction, stats: &mut OptStats) {
+    // Collect all referenced variable names across the function body.
+    let mut used = HashSet::new();
+    collect_used_vars(&func.body, &mut used);
+    prune_dead_stmts(&mut func.body, &used, stats);
+}
+
+fn collect_used_vars(stmts: &[MirStmt], used: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            MirStmt::Let { rvalue, .. } | MirStmt::Assign { rvalue, .. } => {
+                collect_rvalue_vars(rvalue, used);
+            }
+            MirStmt::BoundsCheck {
+                index, eliminated, ..
+            } => {
+                if !eliminated {
+                    collect_operand_var(index, used);
+                }
+            }
+            MirStmt::IndexWrite { index, value, .. } => {
+                collect_operand_var(index, used);
+                collect_operand_var(value, used);
+            }
+            MirStmt::ForLoop {
+                start, end, body, ..
+            } => {
+                collect_operand_var(start, used);
+                if let LoopBound::Operand(op) = end {
+                    collect_operand_var(op, used);
+                }
+                collect_used_vars(body, used);
+            }
+            MirStmt::WhileLoop { cond, body } => {
+                collect_rvalue_vars(cond, used);
+                collect_used_vars(body, used);
+            }
+            MirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                collect_rvalue_vars(cond, used);
+                collect_used_vars(then_body, used);
+                collect_used_vars(else_body, used);
+            }
+            MirStmt::Return(Some(op)) => collect_operand_var(op, used),
+            MirStmt::Return(None) => {}
+        }
+    }
+}
+
+fn collect_rvalue_vars(rv: &Rvalue, used: &mut HashSet<String>) {
+    match rv {
+        Rvalue::Use(op) | Rvalue::Unary { operand: op, .. } | Rvalue::Cast { operand: op, .. } => {
+            collect_operand_var(op, used);
+        }
+        Rvalue::Binary { lhs, rhs, .. } => {
+            collect_operand_var(lhs, used);
+            collect_operand_var(rhs, used);
+        }
+        Rvalue::IndexRead { index, .. } => collect_operand_var(index, used),
+        Rvalue::Call { args, .. } => {
+            for a in args {
+                collect_operand_var(a, used);
+            }
+        }
+        Rvalue::SliceLen(_) => {}
+    }
+}
+
+fn collect_operand_var(op: &Operand, used: &mut HashSet<String>) {
+    if let Operand::Var(v) = op {
+        used.insert(v.clone());
+    }
+}
+
+fn prune_dead_stmts(stmts: &mut Vec<MirStmt>, used: &HashSet<String>, stats: &mut OptStats) {
+    let before = stmts.len();
+    stmts.retain(|stmt| match stmt {
+        MirStmt::Let { name, rvalue, .. } => {
+            // Keep if referenced or potentially side-effecting (call)
+            used.contains(name) || matches!(rvalue, Rvalue::Call { .. })
+        }
+        _ => true,
+    });
+    stats.dead_stmts_removed += before - stmts.len();
+
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            MirStmt::ForLoop { body, .. } | MirStmt::WhileLoop { body, .. } => {
+                prune_dead_stmts(body, used, stats);
+            }
+            MirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                prune_dead_stmts(then_body, used, stats);
+                prune_dead_stmts(else_body, used, stats);
+            }
+            _ => {}
+        }
+    }
+}
