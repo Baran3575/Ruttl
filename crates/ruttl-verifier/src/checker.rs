@@ -1,14 +1,16 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use ruttl_frontend::ast::{BinOp, ContractKind, Expr, ExprKind, TypeRef, UnaryOp};
+use ruttl_frontend::diagnostics::Span;
 use ruttl_mir::{LoopBound, MirFunction, MirProgram, MirStmt, Operand, Rvalue};
 
-use crate::domain::{ConstraintEnv, Interval};
+use crate::domain::{expr_mentions_ident, ConstraintEnv, Interval};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerificationKind {
     PreconditionWellFormed,
+    Precondition,
     BoundsSoundness,
     Postcondition,
     Totality,
@@ -54,17 +56,45 @@ impl VerificationReport {
     }
 }
 
+struct CalleeContract<'a> {
+    params: Vec<&'a str>,
+    requires: Vec<&'a Expr>,
+}
+
 /// Statically verifies contracts, totality, and MIR optimization soundness.
 pub fn verify_program(program: &MirProgram) -> VerificationReport {
     let start = Instant::now();
-    let functions = program.functions.iter().map(verify_function).collect();
+    let callees: HashMap<&str, CalleeContract<'_>> = program
+        .functions
+        .iter()
+        .map(|f| {
+            let params = f.params.iter().map(|p| p.name.as_str()).collect();
+            let requires = f
+                .contracts
+                .iter()
+                .filter_map(|c| match &c.kind {
+                    ContractKind::Requires(expr) => Some(expr),
+                    _ => None,
+                })
+                .collect();
+            (f.name.as_str(), CalleeContract { params, requires })
+        })
+        .collect();
+    let functions = program
+        .functions
+        .iter()
+        .map(|func| verify_function(func, &callees))
+        .collect();
     VerificationReport {
         functions,
         duration_us: start.elapsed().as_micros(),
     }
 }
 
-fn verify_function(func: &MirFunction) -> FunctionVerification {
+fn verify_function(
+    func: &MirFunction,
+    callees: &HashMap<&str, CalleeContract<'_>>,
+) -> FunctionVerification {
     let mut env = ConstraintEnv::default();
     let mut errors = Vec::new();
     let mut is_total = false;
@@ -101,6 +131,7 @@ fn verify_function(func: &MirFunction) -> FunctionVerification {
     let mut ctx = VerifyCtx {
         func_name: &func.name,
         is_total,
+        callees,
         verified_unchecked_accesses: 0,
         checked_accesses: 0,
         return_intervals: Vec::new(),
@@ -144,6 +175,7 @@ fn verify_function(func: &MirFunction) -> FunctionVerification {
 struct VerifyCtx<'a> {
     func_name: &'a str,
     is_total: bool,
+    callees: &'a HashMap<&'a str, CalleeContract<'a>>,
     verified_unchecked_accesses: usize,
     checked_accesses: usize,
     return_intervals: Vec<Interval>,
@@ -173,14 +205,38 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
             MirStmt::Let { name, rvalue, .. } => {
                 verify_rvalue_bounds(rvalue, env, ctx);
                 let iv = eval_rvalue_interval(rvalue, env);
+                let slice_alias = match rvalue {
+                    Rvalue::SliceLen(slice) => Some(slice.clone()),
+                    _ => None,
+                };
+                let bool_expr =
+                    rvalue_to_bool_expr(rvalue, env).filter(|e| !expr_mentions_ident(e, name));
                 env.invalidate_var(name);
                 env.set_interval(name.clone(), iv);
+                if let Some(slice) = slice_alias {
+                    env.set_slice_len_var(name.clone(), slice);
+                }
+                if let Some(expr) = bool_expr {
+                    env.set_bool_expr(name.clone(), expr);
+                }
             }
             MirStmt::Assign { dst, rvalue } => {
                 verify_rvalue_bounds(rvalue, env, ctx);
                 let iv = eval_rvalue_interval(rvalue, env);
+                let slice_alias = match rvalue {
+                    Rvalue::SliceLen(slice) => Some(slice.clone()),
+                    _ => None,
+                };
+                let bool_expr =
+                    rvalue_to_bool_expr(rvalue, env).filter(|e| !expr_mentions_ident(e, dst));
                 env.invalidate_var(dst);
                 env.set_interval(dst.clone(), iv);
+                if let Some(slice) = slice_alias {
+                    env.set_slice_len_var(dst.clone(), slice);
+                }
+                if let Some(expr) = bool_expr {
+                    env.set_bool_expr(dst.clone(), expr);
+                }
             }
             MirStmt::IndexWrite {
                 slice,
@@ -251,11 +307,26 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
                 else_body,
             } => {
                 verify_rvalue_bounds(cond, env, ctx);
+                let cond_expr = rvalue_to_bool_expr(cond, env);
                 let mut then_env = env.clone();
+                if let Some(expr) = &cond_expr {
+                    then_env.assume_expr(expr);
+                }
                 verify_stmts(then_body, &mut then_env, ctx);
                 let mut else_env = env.clone();
+                if let Some(expr) = &cond_expr {
+                    else_env.assume_negated_expr(expr);
+                }
                 verify_stmts(else_body, &mut else_env, ctx);
-                *env = then_env.join(&else_env);
+                let then_returns = stmts_always_return(then_body);
+                let else_returns = stmts_always_return(else_body);
+                if then_returns && !else_returns {
+                    *env = else_env;
+                } else if else_returns && !then_returns {
+                    *env = then_env;
+                } else {
+                    *env = then_env.join(&else_env);
+                }
             }
             MirStmt::Return(Some(op)) => {
                 ctx.return_intervals.push(eval_operand_interval(op, env));
@@ -266,23 +337,247 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
 }
 
 fn verify_rvalue_bounds(rv: &Rvalue, env: &ConstraintEnv, ctx: &mut VerifyCtx<'_>) {
-    if let Rvalue::IndexRead {
-        slice,
-        index,
-        checked,
-    } = rv
-    {
-        if *checked {
-            ctx.checked_accesses += 1;
-        } else if is_operand_in_bounds(index, slice, env) {
-            ctx.verified_unchecked_accesses += 1;
-        } else {
-            ctx.errors.push(VerificationError {
-                function: ctx.func_name.to_string(),
-                kind: VerificationKind::BoundsSoundness,
-                message: format!("unsound unchecked read from {slice}[{index}]: bounds not proven"),
-            });
+    match rv {
+        Rvalue::IndexRead {
+            slice,
+            index,
+            checked,
+        } => {
+            if *checked {
+                ctx.checked_accesses += 1;
+            } else if is_operand_in_bounds(index, slice, env) {
+                ctx.verified_unchecked_accesses += 1;
+            } else {
+                ctx.errors.push(VerificationError {
+                    function: ctx.func_name.to_string(),
+                    kind: VerificationKind::BoundsSoundness,
+                    message: format!(
+                        "unsound unchecked read from {slice}[{index}]: bounds not proven"
+                    ),
+                });
+            }
         }
+        Rvalue::Call { callee, args } => {
+            if let Some(sig) = ctx.callees.get(callee.as_str()) {
+                if args.len() != sig.params.len() {
+                    ctx.errors.push(VerificationError {
+                        function: ctx.func_name.to_string(),
+                        kind: VerificationKind::Precondition,
+                        message: format!(
+                            "call to `{callee}` passes {} argument(s), expected {}",
+                            args.len(),
+                            sig.params.len()
+                        ),
+                    });
+                    return;
+                }
+                let subst: HashMap<&str, &Operand> =
+                    sig.params.iter().copied().zip(args.iter()).collect();
+                for req in &sig.requires {
+                    let substituted = substitute_expr(req, &subst);
+                    if !env.proves_expr(&substituted) {
+                        ctx.errors.push(VerificationError {
+                            function: ctx.func_name.to_string(),
+                            kind: VerificationKind::Precondition,
+                            message: format!(
+                                "call to `{callee}` cannot prove precondition `{}`",
+                                format_expr(req)
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn stmts_always_return(stmts: &[MirStmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        MirStmt::Return(_) => true,
+        MirStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => stmts_always_return(then_body) && stmts_always_return(else_body),
+        _ => false,
+    })
+}
+
+fn operand_to_expr(op: &Operand, env: &ConstraintEnv) -> Expr {
+    let span = Span::default();
+    match op {
+        Operand::ConstInt(v) => Expr {
+            kind: ExprKind::IntLit(*v),
+            span,
+        },
+        Operand::ConstFloat(v) => Expr {
+            kind: ExprKind::FloatLit(*v),
+            span,
+        },
+        Operand::ConstBool(b) => Expr {
+            kind: ExprKind::BoolLit(*b),
+            span,
+        },
+        Operand::Var(name) => {
+            if let Some(slice) = env.get_slice_len_var(name) {
+                Expr {
+                    kind: ExprKind::MethodCall {
+                        receiver: Box::new(Expr {
+                            kind: ExprKind::Ident(slice.to_string()),
+                            span,
+                        }),
+                        method: "len".to_string(),
+                        args: Vec::new(),
+                    },
+                    span,
+                }
+            } else if let Some(expr) = env.get_bool_expr(name) {
+                expr.clone()
+            } else {
+                Expr {
+                    kind: ExprKind::Ident(name.clone()),
+                    span,
+                }
+            }
+        }
+    }
+}
+
+fn rvalue_to_bool_expr(rv: &Rvalue, env: &ConstraintEnv) -> Option<Expr> {
+    let span = Span::default();
+    match rv {
+        Rvalue::Use(Operand::ConstBool(b)) => Some(Expr {
+            kind: ExprKind::BoolLit(*b),
+            span,
+        }),
+        Rvalue::Use(Operand::Var(name)) => env.get_bool_expr(name).cloned(),
+        Rvalue::Unary {
+            op: UnaryOp::Not,
+            operand,
+        } => Some(Expr {
+            kind: ExprKind::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(operand_to_expr(operand, env)),
+            },
+            span,
+        }),
+        Rvalue::Binary { op, lhs, rhs }
+            if matches!(
+                op,
+                BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::And
+                    | BinOp::Or
+            ) =>
+        {
+            Some(Expr {
+                kind: ExprKind::Binary {
+                    op: *op,
+                    lhs: Box::new(operand_to_expr(lhs, env)),
+                    rhs: Box::new(operand_to_expr(rhs, env)),
+                },
+                span,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn substitute_expr(expr: &Expr, subst: &HashMap<&str, &Operand>) -> Expr {
+    let span = expr.span;
+    let kind = match &expr.kind {
+        ExprKind::Ident(name) => match subst.get(name.as_str()) {
+            Some(Operand::ConstInt(v)) => ExprKind::IntLit(*v),
+            Some(Operand::ConstFloat(v)) => ExprKind::FloatLit(*v),
+            Some(Operand::ConstBool(b)) => ExprKind::BoolLit(*b),
+            Some(Operand::Var(arg_name)) => ExprKind::Ident(arg_name.clone()),
+            None => ExprKind::Ident(name.clone()),
+        },
+        ExprKind::Unary { op, expr } => ExprKind::Unary {
+            op: *op,
+            expr: Box::new(substitute_expr(expr, subst)),
+        },
+        ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+            op: *op,
+            lhs: Box::new(substitute_expr(lhs, subst)),
+            rhs: Box::new(substitute_expr(rhs, subst)),
+        },
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } => ExprKind::MethodCall {
+            receiver: Box::new(substitute_expr(receiver, subst)),
+            method: method.clone(),
+            args: args.iter().map(|a| substitute_expr(a, subst)).collect(),
+        },
+        ExprKind::Index { base, index } => ExprKind::Index {
+            base: Box::new(substitute_expr(base, subst)),
+            index: Box::new(substitute_expr(index, subst)),
+        },
+        ExprKind::Call { callee, args } => ExprKind::Call {
+            callee: callee.clone(),
+            args: args.iter().map(|a| substitute_expr(a, subst)).collect(),
+        },
+        ExprKind::Cast { expr, ty } => ExprKind::Cast {
+            expr: Box::new(substitute_expr(expr, subst)),
+            ty: ty.clone(),
+        },
+        ExprKind::ArrayLit(elems) => {
+            ExprKind::ArrayLit(elems.iter().map(|e| substitute_expr(e, subst)).collect())
+        }
+        other => other.clone(),
+    };
+    Expr { kind, span }
+}
+
+fn format_expr(expr: &Expr) -> String {
+    match &expr.kind {
+        ExprKind::IntLit(v) => v.to_string(),
+        ExprKind::FloatLit(v) => v.to_string(),
+        ExprKind::BoolLit(b) => b.to_string(),
+        ExprKind::StrLit(s) => format!("{s:?}"),
+        ExprKind::Ident(name) => name.clone(),
+        ExprKind::Unary { op, expr } => {
+            let sym = match op {
+                UnaryOp::Neg => "-",
+                UnaryOp::Not => "!",
+            };
+            format!("{sym}{}", format_expr(expr))
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            format!("{} {} {}", format_expr(lhs), op.as_str(), format_expr(rhs))
+        }
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            let rendered: Vec<String> = args.iter().map(format_expr).collect();
+            format!(
+                "{}.{method}({})",
+                format_expr(receiver),
+                rendered.join(", ")
+            )
+        }
+        ExprKind::Index { base, index } => format!("{}[{}]", format_expr(base), format_expr(index)),
+        ExprKind::Call { callee, args } => {
+            let rendered: Vec<String> = args.iter().map(format_expr).collect();
+            format!("{callee}({})", rendered.join(", "))
+        }
+        ExprKind::Cast { expr, ty } => {
+            format!("({} as {})", format_expr(expr), ty.to_rust_string())
+        }
+        ExprKind::ArrayLit(elems) => {
+            let rendered: Vec<String> = elems.iter().map(format_expr).collect();
+            format!("[{}]", rendered.join(", "))
+        }
+        ExprKind::If { .. } => "if ...".to_string(),
     }
 }
 

@@ -5,7 +5,7 @@ pub use driver::{
     compile_rust_with_rustc, compile_source, CompileArtifact, CompileOptions, CompileTimings,
     CrateType,
 };
-pub use rust_emit::emit_rust;
+pub use rust_emit::{emit_rust, try_emit_rust};
 
 #[cfg(test)]
 mod tests {
@@ -406,5 +406,51 @@ mod tests {
             ),
             "ok"
         );
+    }
+
+    #[test]
+    fn try_emit_rust_rejects_if_expr_in_pub_requires() {
+        use ruttl_frontend::ast::{Block, Contract, ContractKind, Expr, ExprKind};
+        use ruttl_frontend::diagnostics::Span;
+
+        let src = r#"
+            pub fn f(x: i64) -> i64 {
+                return x;
+            }
+        "#;
+        let ast = parse_source(src).expect("parse succeeds");
+        let mut mir = Lowerer::lower_program(&ast);
+        let span = Span::default();
+        mir.functions[0].contracts.push(Contract {
+            kind: ContractKind::Requires(Expr {
+                kind: ExprKind::If {
+                    cond: Box::new(Expr {
+                        kind: ExprKind::BoolLit(true),
+                        span,
+                    }),
+                    then_block: Block {
+                        stmts: Vec::new(),
+                        tail: Some(Box::new(Expr {
+                            kind: ExprKind::BoolLit(true),
+                            span,
+                        })),
+                        span,
+                    },
+                    else_block: Block {
+                        stmts: Vec::new(),
+                        tail: Some(Box::new(Expr {
+                            kind: ExprKind::BoolLit(false),
+                            span,
+                        })),
+                        span,
+                    },
+                },
+                span,
+            }),
+            span,
+        });
+        let err = try_emit_rust(&mir, true)
+            .expect_err("ExprKind::If in pub #[requires] must be rejected");
+        assert!(err.contains("conditional `if` expression"));
     }
 }

@@ -6,7 +6,7 @@ use ruttl_frontend::parse_source;
 use ruttl_mir::{optimize_program, Lowerer, MirProgram, OptConfig, OptStats};
 use ruttl_verifier::{verify_program, VerificationReport};
 
-use crate::rust_emit::emit_rust;
+use crate::rust_emit::try_emit_rust;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrateType {
@@ -93,7 +93,8 @@ pub fn compile_source(source: &str, opts: &CompileOptions) -> Result<CompileArti
     }
 
     let t4 = Instant::now();
-    let emitted_rust = emit_rust(&mir, opts.use_unchecked);
+    let allow_unchecked = opts.use_unchecked && opts.verify && verification.is_ok();
+    let emitted_rust = try_emit_rust(&mir, allow_unchecked)?;
     timings.emit_us = t4.elapsed().as_micros();
 
     let mut compiled_output = None;
