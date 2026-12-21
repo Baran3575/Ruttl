@@ -66,6 +66,81 @@ mod tests {
     }
 
     #[test]
+    fn simd_dispatched_matches_scalar_across_edge_lengths_and_unaligned_slices() {
+        const EDGE_LENGTHS: &[usize] = &[
+            0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 129, 257,
+        ];
+
+        for &len in EDGE_LENGTHS {
+            // Allocate with +1 element so we can test both aligned (`&[..len]`)
+            // and unaligned (`&[1..len + 1]`) sub-slices of exact length `len`.
+            let a_full: Vec<f64> = (0..=len)
+                .map(|i| ((i as f64) * 0.37 - 12.5).sin())
+                .collect();
+            let b_full: Vec<f64> = (0..=len)
+                .map(|i| ((i as f64) * 0.53 + 3.25).cos())
+                .collect();
+            let bytes_full: Vec<u8> = (0..=len).map(|i| ((i * 73 + 29) & 0xff) as u8).collect();
+
+            for offset in [0usize, 1] {
+                let a = &a_full[offset..offset + len];
+                let b = &b_full[offset..offset + len];
+                let bytes = &bytes_full[offset..offset + len];
+
+                // dot_product_f64
+                let dot_scalar = simd::dot_product_f64_scalar(a, b);
+                let dot_fast = dot_product_f64(a, b);
+                assert!(
+                    (dot_fast - dot_scalar).abs() <= 1e-12 * dot_scalar.abs().max(1.0),
+                    "dot_product_f64 mismatch at len={len}, offset={offset}: fast={dot_fast}, scalar={dot_scalar}"
+                );
+
+                // axpy_f64
+                let alpha = -1.625;
+                let mut y_scalar = b_full.clone();
+                let mut y_fast = b_full.clone();
+                simd::axpy_f64_scalar(alpha, a, &mut y_scalar[offset..offset + len]);
+                axpy_f64(alpha, a, &mut y_fast[offset..offset + len]);
+                for i in 0..len {
+                    let s = y_scalar[offset + i];
+                    let f = y_fast[offset + i];
+                    assert!(
+                        (f - s).abs() <= 1e-12 * s.abs().max(1.0),
+                        "axpy_f64 mismatch at len={len}, offset={offset}, idx={i}: fast={f}, scalar={s}"
+                    );
+                }
+
+                // stencil_3pt_f64 (fill sentinels to verify boundaries remain untouched)
+                let sentinel = 1234.5;
+                let mut st_scalar = vec![sentinel; len + 1];
+                let mut st_fast = vec![sentinel; len + 1];
+                simd::stencil_3pt_f64_scalar(a, &mut st_scalar[offset..offset + len]);
+                stencil_3pt_f64(a, &mut st_fast[offset..offset + len]);
+                for i in 0..len {
+                    let s = st_scalar[offset + i];
+                    let f = st_fast[offset + i];
+                    assert!(
+                        (f - s).abs() <= 1e-12,
+                        "stencil_3pt_f64 mismatch at len={len}, offset={offset}, idx={i}: fast={f}, scalar={s}"
+                    );
+                }
+                if len >= 1 {
+                    assert_eq!(st_fast[offset], sentinel);
+                    assert_eq!(st_fast[offset + len - 1], sentinel);
+                }
+
+                // xor_fold_bytes (exact bit-for-bit equality)
+                let xor_scalar = simd::xor_fold_bytes_scalar(bytes);
+                let xor_fast = xor_fold_bytes(bytes);
+                assert_eq!(
+                    xor_fast, xor_scalar,
+                    "xor_fold_bytes mismatch at len={len}, offset={offset}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn ruttl_vec_verified_access() {
         let mut v = RuttlVec::from_vec(vec![10, 20, 30]);
         let idx = v.prove_index(1).expect("index 1 in bounds");

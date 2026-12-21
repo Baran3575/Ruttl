@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use ruttl_frontend::ast::{BinOp, Contract, ContractKind, Expr, ExprKind};
+use ruttl_frontend::ast::{BinOp, Contract, ContractKind, Expr, ExprKind, TypeRef, UnaryOp};
 
-use crate::ir::{LoopBound, MirFunction, MirProgram, MirStmt, Operand, Rvalue, SimdKind, SimdPlan};
+use crate::ir::{
+    LoopBound, MirFunction, MirParam, MirProgram, MirStmt, Operand, Rvalue, SimdKind, SimdPlan,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct OptConfig {
@@ -53,7 +55,7 @@ pub fn optimize_program(program: &mut MirProgram, config: OptConfig) -> OptStats
             simplify_stmts(&mut func.body, &mut stats);
         }
         if config.enable_bce {
-            let mut env = BoundsEnv::from_contracts(&func.contracts);
+            let mut env = BoundsEnv::from_contracts(&func.params, &func.contracts);
             eliminate_bounds_checks(&mut func.body, &mut env, &mut stats);
         } else {
             count_bounds_checks(&func.body, &mut stats);
@@ -173,15 +175,22 @@ fn simplify_rvalue(rv: &mut Rvalue, stats: &mut OptStats) {
 struct BoundsEnv {
     /// Slices known to have equal lengths: slice -> set of equal-length slices
     equal_lens: HashMap<String, HashSet<String>>,
-    /// Variables proven to satisfy `0 <= var < slice.len()`
-    in_bounds_vars: HashMap<String, HashSet<String>>,
+    /// Variables proven to satisfy `var >= 0` (unsigned params, loop headers, or explicit contracts)
+    non_negative_vars: HashSet<String>,
+    /// Variables proven to satisfy `var < slice.len()`
+    lt_slice_len: HashMap<String, HashSet<String>>,
     /// Constant upper bounds on slice lengths: slice -> known minimum length
     min_slice_len: HashMap<String, i64>,
 }
 
 impl BoundsEnv {
-    fn from_contracts(contracts: &[Contract]) -> Self {
+    fn from_contracts(params: &[MirParam], contracts: &[Contract]) -> Self {
         let mut env = Self::default();
+        for param in params {
+            if is_unsigned_int_type(&param.ty) {
+                env.non_negative_vars.insert(param.name.clone());
+            }
+        }
         for c in contracts {
             if let ContractKind::Requires(expr) = &c.kind {
                 env.absorb_predicate(expr);
@@ -207,6 +216,10 @@ impl BoundsEnv {
             } => {
                 if let (Some(a), Some(b)) = (extract_slice_len(lhs), extract_slice_len(rhs)) {
                     self.add_equal_len(&a, &b);
+                } else if let (ExprKind::Ident(var), Some(k)) = (&lhs.kind, extract_int_lit(rhs)) {
+                    if k >= 0 {
+                        self.non_negative_vars.insert(var.clone());
+                    }
                 }
             }
             ExprKind::Binary {
@@ -215,7 +228,22 @@ impl BoundsEnv {
                 rhs,
             } => {
                 if let (ExprKind::Ident(var), Some(slice)) = (&lhs.kind, extract_slice_len(rhs)) {
-                    self.mark_in_bounds(var, &slice);
+                    self.mark_lt_slice_len(var, &slice);
+                } else if let (Some(k), ExprKind::Ident(var)) = (extract_int_lit(lhs), &rhs.kind) {
+                    if k >= -1 {
+                        self.non_negative_vars.insert(var.clone());
+                    }
+                }
+            }
+            ExprKind::Binary {
+                op: BinOp::Le,
+                lhs,
+                rhs,
+            } => {
+                if let (Some(k), ExprKind::Ident(var)) = (extract_int_lit(lhs), &rhs.kind) {
+                    if k >= 0 {
+                        self.non_negative_vars.insert(var.clone());
+                    }
                 }
             }
             ExprKind::Binary {
@@ -223,9 +251,13 @@ impl BoundsEnv {
                 lhs,
                 rhs,
             } => {
-                if let (Some(slice), ExprKind::IntLit(k)) = (extract_slice_len(lhs), &rhs.kind) {
+                if let (Some(slice), Some(k)) = (extract_slice_len(lhs), extract_int_lit(rhs)) {
                     let entry = self.min_slice_len.entry(slice).or_insert(0);
-                    *entry = (*entry).max(*k);
+                    *entry = (*entry).max(k);
+                } else if let (ExprKind::Ident(var), Some(k)) = (&lhs.kind, extract_int_lit(rhs)) {
+                    if k >= 0 {
+                        self.non_negative_vars.insert(var.clone());
+                    }
                 }
             }
             ExprKind::Binary {
@@ -233,9 +265,13 @@ impl BoundsEnv {
                 lhs,
                 rhs,
             } => {
-                if let (Some(slice), ExprKind::IntLit(k)) = (extract_slice_len(lhs), &rhs.kind) {
+                if let (Some(slice), Some(k)) = (extract_slice_len(lhs), extract_int_lit(rhs)) {
                     let entry = self.min_slice_len.entry(slice).or_insert(0);
                     *entry = (*entry).max(k.saturating_add(1));
+                } else if let (ExprKind::Ident(var), Some(k)) = (&lhs.kind, extract_int_lit(rhs)) {
+                    if k >= -1 {
+                        self.non_negative_vars.insert(var.clone());
+                    }
                 }
             }
             _ => {}
@@ -257,23 +293,83 @@ impl BoundsEnv {
         }
     }
 
-    fn mark_in_bounds(&mut self, var: &str, slice: &str) {
+    fn mark_lt_slice_len(&mut self, var: &str, slice: &str) {
         let mut targets = HashSet::new();
         targets.insert(slice.to_string());
         if let Some(eqs) = self.equal_lens.get(slice) {
             targets.extend(eqs.iter().cloned());
         }
-        self.in_bounds_vars
+        self.lt_slice_len
             .entry(var.to_string())
             .or_default()
             .extend(targets);
     }
 
+    fn mark_in_bounds(&mut self, var: &str, slice: &str) {
+        self.non_negative_vars.insert(var.to_string());
+        self.mark_lt_slice_len(var, slice);
+    }
+
+    fn invalidate_var(&mut self, var: &str) {
+        self.non_negative_vars.remove(var);
+        self.lt_slice_len.remove(var);
+    }
+
+    fn join(&self, other: &Self) -> Self {
+        let mut equal_lens = HashMap::new();
+        for (slice, group_a) in &self.equal_lens {
+            if let Some(group_b) = other.equal_lens.get(slice) {
+                let inter: HashSet<String> = group_a.intersection(group_b).cloned().collect();
+                if inter.len() > 1 {
+                    equal_lens.insert(slice.clone(), inter);
+                }
+            }
+        }
+
+        let non_negative_vars: HashSet<String> = self
+            .non_negative_vars
+            .intersection(&other.non_negative_vars)
+            .cloned()
+            .collect();
+
+        let mut lt_slice_len = HashMap::new();
+        for (var, slices_a) in &self.lt_slice_len {
+            if let Some(slices_b) = other.lt_slice_len.get(var) {
+                let inter: HashSet<String> = slices_a.intersection(slices_b).cloned().collect();
+                if !inter.is_empty() {
+                    lt_slice_len.insert(var.clone(), inter);
+                }
+            }
+        }
+
+        let mut min_slice_len = HashMap::new();
+        for (slice, &len_a) in &self.min_slice_len {
+            if let Some(&len_b) = other.min_slice_len.get(slice) {
+                min_slice_len.insert(slice.clone(), len_a.min(len_b));
+            }
+        }
+
+        Self {
+            equal_lens,
+            non_negative_vars,
+            lt_slice_len,
+            min_slice_len,
+        }
+    }
+
     fn prove_in_bounds(&self, slice: &str, index: &Operand) -> Option<String> {
         match index {
             Operand::Var(var) => {
-                if let Some(slices) = self.in_bounds_vars.get(var) {
-                    if slices.contains(slice) {
+                if !self.non_negative_vars.contains(var) {
+                    return None;
+                }
+                if let Some(slices) = self.lt_slice_len.get(var) {
+                    let in_slice = slices.contains(slice)
+                        || self
+                            .equal_lens
+                            .get(slice)
+                            .is_some_and(|eqs| eqs.iter().any(|eq_s| slices.contains(eq_s)));
+                    if in_slice {
                         return Some(format!("0 <= {var} < {slice}.len()"));
                     }
                 }
@@ -289,6 +385,25 @@ impl BoundsEnv {
             }
             _ => None,
         }
+    }
+}
+
+fn is_unsigned_int_type(ty: &TypeRef) -> bool {
+    matches!(
+        ty,
+        TypeRef::Named(name)
+            if matches!(name.as_str(), "usize" | "u8" | "u16" | "u32" | "u64" | "u128")
+    )
+}
+
+fn extract_int_lit(expr: &Expr) -> Option<i64> {
+    match &expr.kind {
+        ExprKind::IntLit(k) => Some(*k),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => extract_int_lit(expr).and_then(i64::checked_neg),
+        _ => None,
     }
 }
 
@@ -330,31 +445,41 @@ fn eliminate_bounds_checks(stmts: &mut [MirStmt], env: &mut BoundsEnv, stats: &m
                     last_eliminated = None;
                 }
             }
-            MirStmt::Let {
-                rvalue:
-                    Rvalue::IndexRead {
-                        slice,
-                        index,
-                        checked,
-                    },
-                ..
-            }
-            | MirStmt::Assign {
-                rvalue:
-                    Rvalue::IndexRead {
-                        slice,
-                        index,
-                        checked,
-                    },
-                ..
-            } => {
-                if env.prove_in_bounds(slice, index).is_some()
-                    || last_eliminated
-                        .as_ref()
-                        .is_some_and(|(s, i)| s == slice && i == index)
+            MirStmt::Let { name, rvalue, .. } => {
+                if let Rvalue::IndexRead {
+                    slice,
+                    index,
+                    checked,
+                } = rvalue
                 {
-                    *checked = false;
+                    if env.prove_in_bounds(slice, index).is_some()
+                        || last_eliminated
+                            .as_ref()
+                            .is_some_and(|(s, i)| s == slice && i == index)
+                    {
+                        *checked = false;
+                    }
                 }
+                env.invalidate_var(name);
+                last_eliminated = None;
+            }
+            MirStmt::Assign { dst, rvalue } => {
+                if let Rvalue::IndexRead {
+                    slice,
+                    index,
+                    checked,
+                } = rvalue
+                {
+                    if env.prove_in_bounds(slice, index).is_some()
+                        || last_eliminated
+                            .as_ref()
+                            .is_some_and(|(s, i)| s == slice && i == index)
+                    {
+                        *checked = false;
+                    }
+                }
+                env.invalidate_var(dst);
+                last_eliminated = None;
             }
             MirStmt::IndexWrite {
                 slice,
@@ -365,6 +490,7 @@ fn eliminate_bounds_checks(stmts: &mut [MirStmt], env: &mut BoundsEnv, stats: &m
                 if env.prove_in_bounds(slice, index).is_some() {
                     *checked = false;
                 }
+                last_eliminated = None;
             }
             MirStmt::ForLoop {
                 var,
@@ -380,11 +506,25 @@ fn eliminate_bounds_checks(stmts: &mut [MirStmt], env: &mut BoundsEnv, stats: &m
                         inner_env.mark_in_bounds(var, slice_name);
                     }
                 }
+                let mut mutated = HashSet::new();
+                collect_mutated_vars(body, &mut mutated);
+                for v in &mutated {
+                    inner_env.invalidate_var(v);
+                }
                 eliminate_bounds_checks(body, &mut inner_env, stats);
+                *env = env.join(&inner_env);
+                last_eliminated = None;
             }
             MirStmt::WhileLoop { body, .. } => {
                 let mut inner_env = env.clone();
+                let mut mutated = HashSet::new();
+                collect_mutated_vars(body, &mut mutated);
+                for v in &mutated {
+                    inner_env.invalidate_var(v);
+                }
                 eliminate_bounds_checks(body, &mut inner_env, stats);
+                *env = env.join(&inner_env);
+                last_eliminated = None;
             }
             MirStmt::If {
                 then_body,
@@ -395,6 +535,39 @@ fn eliminate_bounds_checks(stmts: &mut [MirStmt], env: &mut BoundsEnv, stats: &m
                 eliminate_bounds_checks(then_body, &mut then_env, stats);
                 let mut else_env = env.clone();
                 eliminate_bounds_checks(else_body, &mut else_env, stats);
+                *env = then_env.join(&else_env);
+                last_eliminated = None;
+            }
+            MirStmt::Return(_) => {
+                last_eliminated = None;
+            }
+        }
+    }
+}
+
+fn collect_mutated_vars(stmts: &[MirStmt], out: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            MirStmt::Assign { dst, .. } => {
+                out.insert(dst.clone());
+            }
+            MirStmt::Let { name, .. } => {
+                out.insert(name.clone());
+            }
+            MirStmt::ForLoop { var, body, .. } => {
+                out.insert(var.clone());
+                collect_mutated_vars(body, out);
+            }
+            MirStmt::WhileLoop { body, .. } => {
+                collect_mutated_vars(body, out);
+            }
+            MirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_mutated_vars(then_body, out);
+                collect_mutated_vars(else_body, out);
             }
             _ => {}
         }
