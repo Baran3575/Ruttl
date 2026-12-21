@@ -1,142 +1,143 @@
-use std::process::Command;
+use ruttl_codegen::{
+    run_differential_case, run_differential_corpus, shared_compat_corpus, CaseStatus,
+    DifferentialCase, FailureStage,
+};
 
-use ruttl_codegen::{compile_rust_with_rustc, compile_source, CompileOptions, CrateType};
+fn find_corpus_case(name: &str) -> &'static DifferentialCase {
+    shared_compat_corpus()
+        .iter()
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("expected shared corpus case '{name}' to exist"))
+}
 
-fn assert_differential_match(name: &str, ruttl_kernel: &str, harness_main: &str) {
-    let base_art = compile_source(
-        ruttl_kernel,
-        &CompileOptions {
-            opt_level: 0,
-            verify: false,
-            crate_type: CrateType::Bin,
-            output_path: None,
-            use_unchecked: false,
-            target_cpu: None,
-        },
-    )
-    .expect("baseline emit should succeed");
+#[test]
+fn shared_compat_corpus_passes_all_non_xfail_cases_against_raw_rustc() {
+    let report = run_differential_corpus(shared_compat_corpus());
 
-    let opt_art = compile_source(
-        ruttl_kernel,
-        &CompileOptions {
-            opt_level: 3,
-            verify: true,
-            crate_type: CrateType::Bin,
-            output_path: None,
-            use_unchecked: true,
-            target_cpu: None,
-        },
-    )
-    .expect("Ruttl verified optimization should succeed");
+    assert!(
+        report.total_count() > 3,
+        "shared corpus must expand beyond the original 3 i64 kernels"
+    );
 
-    assert!(opt_art.verification.is_ok());
+    for res in &report.cases {
+        if !res.xfail {
+            assert_eq!(
+                res.status,
+                CaseStatus::Pass,
+                "non-xfail case '{}' diverged from raw rustc at stage {:?}: {}",
+                res.name,
+                res.failure_stage,
+                res.diagnostic.as_deref().unwrap_or("<no diagnostic>")
+            );
+        }
+    }
 
-    let tmp_dir = std::env::temp_dir().join("ruttl_diff_tests");
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let base_bin = tmp_dir.join(format!("{name}_base"));
-    let opt_bin = tmp_dir.join(format!("{name}_ruttl"));
+    assert!(
+        report.all_non_xfail_passed(),
+        "expected all non-xfail cases to pass:\n{}",
+        report.to_text()
+    );
+}
 
-    let base_src = format!("{}\n{}", base_art.emitted_rust, harness_main);
-    let opt_src = format!("{}\n{}", opt_art.emitted_rust, harness_main);
+#[test]
+fn existing_i64_cases_pass_three_way_equivalence() {
+    for name in [
+        "dot_product_i64",
+        "scale_copy_i64",
+        "three_slice_linear_combination_i64",
+        "branching_and_algebraic_simplification_i64",
+        "algebraic_identities_i64",
+    ] {
+        let res = run_differential_case(find_corpus_case(name));
+        assert_eq!(
+            res.status,
+            CaseStatus::Pass,
+            "case '{name}' failed at {:?}: {}",
+            res.failure_stage,
+            res.diagnostic.as_deref().unwrap_or("<no diagnostic>")
+        );
+    }
+}
 
-    compile_rust_with_rustc(&base_src, &base_bin, CrateType::Bin, 2, None)
-        .expect("baseline rustc compile should succeed");
-    compile_rust_with_rustc(&opt_src, &opt_bin, CrateType::Bin, 3, None)
-        .expect("Ruttl rustc compile should succeed");
+#[test]
+fn radix_integer_literals_expose_mismatch_against_raw_rustc() {
+    let case = find_corpus_case("radix_integer_literals");
+    let res = run_differential_case(case);
 
-    let out_base = Command::new(&base_bin)
-        .output()
-        .expect("baseline binary should run");
-    let out_opt = Command::new(&opt_bin)
-        .output()
-        .expect("Ruttl binary should run");
+    // Without xfail, a radix literal kernel must report a concrete mismatch rather than passing silently
+    let strict_case = DifferentialCase {
+        expected_failure: None,
+        ..*case
+    };
+    let strict_res = run_differential_case(&strict_case);
 
-    let _ = std::fs::remove_file(&base_bin);
-    let _ = std::fs::remove_file(&opt_bin);
-
-    assert!(out_base.status.success(), "baseline exited non-zero");
-    assert!(out_opt.status.success(), "Ruttl exited non-zero");
+    assert_eq!(res.status, CaseStatus::XFail);
+    assert_eq!(strict_res.status, CaseStatus::Fail);
     assert_eq!(
-        String::from_utf8_lossy(&out_base.stdout),
-        String::from_utf8_lossy(&out_opt.stdout),
-        "differential mismatch on {name}"
+        strict_res.failure_stage,
+        Some(FailureStage::RuttlOpt0Mismatch),
+        "expected radix literals (0xFF, 0b1010, 0o77) to diverge at ruttl_opt0_mismatch, got: {:?}",
+        strict_res
+    );
+    let diag = strict_res
+        .diagnostic
+        .as_deref()
+        .expect("mismatch must include diagnostic");
+    assert!(
+        diag.contains("328") && diag.contains("0"),
+        "expected diagnostic to show raw rustc output (328) vs Ruttl output (0), got: {diag}"
     );
 }
 
 #[test]
-fn differential_dot_product_matches_standard_rust() {
-    assert_differential_match(
-        "diff_dot_product",
-        r#"
-            #[requires(a.len() == b.len())]
-            #[total]
-            pub fn dot_i64(a: &[i64], b: &[i64]) -> i64 {
-                let mut acc: i64 = 0;
-                for i in 0..a.len() {
-                    acc += a[i] * b[i];
-                }
-                return acc;
-            }
-        "#,
-        r#"
-            fn main() {
-                let a: Vec<i64> = (0..128).map(|i| i * 2 - 50).collect();
-                let b: Vec<i64> = (0..128).map(|i| 128 - i).collect();
-                println!("{}", dot_i64(&a, &b));
-            }
-        "#,
-    );
+fn known_frontend_bugs_fail_differential_oracle_instead_of_passing_silently() {
+    for name in [
+        "immutable_ref_param",
+        "mutable_ref_param",
+        "no_mangle_attribute",
+    ] {
+        let case = find_corpus_case(name);
+        let res = run_differential_case(case);
+        assert_eq!(
+            res.status,
+            CaseStatus::XFail,
+            "expected known frontend bug '{name}' to be detected as XFail, got: {res:?}"
+        );
+        assert!(
+            res.failure_stage.is_some(),
+            "expected '{name}' to record the failing stage"
+        );
+        // Raw rustc baseline must succeed so we are truly testing a Ruttl divergence
+        assert_ne!(
+            res.failure_stage,
+            Some(FailureStage::RustcBaselineCompile),
+            "raw rustc baseline should compile '{name}': {:?}",
+            res.diagnostic
+        );
+        assert_ne!(
+            res.failure_stage,
+            Some(FailureStage::RustcBaselineRun),
+            "raw rustc baseline should run '{name}': {:?}",
+            res.diagnostic
+        );
+    }
 }
 
 #[test]
-fn differential_three_slice_linear_combination_matches_standard_rust() {
-    assert_differential_match(
-        "diff_three_slice",
-        r#"
-            #[requires(a.len() == b.len() && b.len() == out.len())]
-            #[total]
-            pub fn fused_add_mul(a: &[i64], b: &[i64], out: &mut [i64], scale: i64) {
-                for i in 0..a.len() {
-                    out[i] = a[i] * scale + b[i];
-                }
-            }
-        "#,
-        r#"
-            fn main() {
-                let a: Vec<i64> = (1..=64).collect();
-                let b: Vec<i64> = (1..=64).map(|x| x * x).collect();
-                let mut out = vec![0i64; 64];
-                fused_add_mul(&a, &b, &mut out, 3);
-                println!("{:?}", &out[..8]);
-                println!("{}", out.iter().sum::<i64>());
-            }
-        "#,
-    );
-}
+fn report_marks_non_xfail_divergence_as_failed_and_emits_valid_json() {
+    let mut strict_radix = *find_corpus_case("radix_integer_literals");
+    strict_radix.expected_failure = None;
 
-#[test]
-fn differential_branching_and_algebraic_simplification_matches_standard_rust() {
-    assert_differential_match(
-        "diff_branch_algebra",
-        r#"
-            #[total]
-            pub fn poly(x: i64) -> i64 {
-                let zero_term: i64 = x * 0;
-                let id_term: i64 = x * 1 + 0;
-                let c: i64 = 6 * 7;
-                if id_term > 10 {
-                    return id_term + c + zero_term;
-                } else {
-                    return id_term - c;
-                }
-            }
-        "#,
-        r#"
-            fn main() {
-                for v in [-5, 0, 10, 11, 50] {
-                    println!("{} => {}", v, poly(v));
-                }
-            }
-        "#,
-    );
+    let report = run_differential_corpus(&[*find_corpus_case("dot_product_i64"), strict_radix]);
+    assert_eq!(report.total_count(), 2);
+    assert_eq!(report.passed_count(), 1);
+    assert_eq!(report.xfail_count(), 0);
+    assert_eq!(report.unexpected_failure_count(), 1);
+    assert!(!report.all_non_xfail_passed());
+
+    let json = report.to_json();
+    assert!(json.contains("\"passed\": 1"));
+    assert!(json.contains("\"total\": 2"));
+    assert!(json.contains("\"failure_stage\": \"ruttl_opt0_mismatch\""));
+    assert!(json.contains("\"diagnostic\":"));
 }

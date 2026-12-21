@@ -1,6 +1,11 @@
+pub mod differential;
 pub mod driver;
 pub mod rust_emit;
 
+pub use differential::{
+    run_differential_case, run_differential_corpus, shared_compat_corpus, strip_ruttl_contracts,
+    CaseStatus, DifferentialCase, DifferentialCaseResult, DifferentialReport, FailureStage,
+};
 pub use driver::{
     compile_rust_with_rustc, compile_source, CompileArtifact, CompileOptions, CompileTimings,
     CrateType,
@@ -452,5 +457,74 @@ mod tests {
         let err = try_emit_rust(&mir, true)
             .expect_err("ExprKind::If in pub #[requires] must be rejected");
         assert!(err.contains("conditional `if` expression"));
+    }
+
+    #[test]
+    fn strip_ruttl_contracts_removes_only_ruttl_attributes() {
+        let src = r###"
+            #[no_mangle]
+            #[requires(a.len() == b.len() && (a[0] + b[1]) >= 0)]
+            #[ensures(result >= (a[0] * (1 + 2)))]
+            #[total]
+            #[inline(never)]
+            pub fn demo<'a>(a: &'a [i64], b: &'a [i64]) -> i64 {
+                // #[requires(not_stripped_in_line_comment)]
+                /* #[ensures(not_stripped_in_block_comment /* nested #[total] */)] */
+                let s1 = "#[requires(in_string)] #[total]";
+                let s2 = r#"#[ensures(in_raw_string)] #[total]"#;
+                let s3 = r##"#[requires("nested")]"##;
+                let c1 = '#';
+                let c2 = '\'';
+                let hex = 0xFF;
+                let bin = 0b1010;
+                let oct = 0o77;
+                hex + bin + oct + a[0] + b[0]
+            }
+        "###;
+
+        let stripped = strip_ruttl_contracts(src);
+        assert!(stripped.contains("#[no_mangle]"));
+        assert!(stripped.contains("#[inline(never)]"));
+        assert!(stripped.contains("fn demo<'a>(a: &'a [i64], b: &'a [i64]) -> i64"));
+        assert!(stripped.contains("// #[requires(not_stripped_in_line_comment)]"));
+        assert!(stripped
+            .contains("/* #[ensures(not_stripped_in_block_comment /* nested #[total] */)] */"));
+        assert!(stripped.contains(r##"let s1 = "#[requires(in_string)] #[total]";"##));
+        assert!(stripped.contains(r###"let s2 = r#"#[ensures(in_raw_string)] #[total]"#;"###));
+        assert!(stripped.contains(r####"let s3 = r##"#[requires("nested")]"##;"####));
+        assert!(stripped.contains("let c1 = '#';"));
+        assert!(stripped.contains(r"let c2 = '\'';"));
+        assert!(stripped.contains("0xFF"));
+        assert!(stripped.contains("0b1010"));
+        assert!(stripped.contains("0o77"));
+        assert!(!stripped.contains("#[requires(a.len()"));
+        assert!(!stripped.contains("#[ensures(result"));
+        // Only the comment/string occurrences of #[total] should remain
+        assert_eq!(stripped.matches("#[total]").count(), 3);
+    }
+
+    #[test]
+    fn strip_ruttl_contracts_preserves_similar_names_and_inner_attrs() {
+        let src = r#"
+            #![allow(dead_code)]
+            #[total_count]
+            #[requires_something(x)]
+            #[my_mod::requires(x)]
+            #[total]
+            pub fn f(x: i64) -> i64 { x }
+        "#;
+        let stripped = strip_ruttl_contracts(src);
+        assert!(stripped.contains("#![allow(dead_code)]"));
+        assert!(stripped.contains("#[total_count]"));
+        assert!(stripped.contains("#[requires_something(x)]"));
+        assert!(stripped.contains("#[my_mod::requires(x)]"));
+        assert!(!stripped.contains("#[total]"));
+    }
+
+    #[test]
+    fn strip_ruttl_contracts_does_not_panic_on_malformed_attrs() {
+        let malformed = "#[requires(a.len() == b.len() pub fn f() {}";
+        let stripped = strip_ruttl_contracts(malformed);
+        assert_eq!(stripped, malformed);
     }
 }

@@ -1,8 +1,10 @@
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 use ruttl_benchmarks::run_suite;
-use ruttl_codegen::{compile_rust_with_rustc, compile_source, CompileOptions, CrateType};
+use ruttl_codegen::{
+    compile_source, run_differential_corpus, shared_compat_corpus, CompileOptions, CrateType,
+};
 use ruttl_frontend::parse_source;
 use ruttl_mir::{optimize_program, Lowerer, OptConfig};
 use ruttl_verifier::verify_program;
@@ -287,162 +289,17 @@ fn cmd_bench(args: &[String]) -> ExitCode {
     }
 }
 
-struct CompatCase {
-    name: &'static str,
-    ruttl_kernel: &'static str,
-    harness_main: &'static str,
-}
-
 fn cmd_compat(args: &[String]) -> ExitCode {
     let json = args.iter().any(|a| a == "--json");
-    let cases = [
-        CompatCase {
-            name: "dot_product_i64",
-            ruttl_kernel: r#"
-                #[requires(a.len() == b.len())]
-                #[total]
-                pub fn dot_i64(a: &[i64], b: &[i64]) -> i64 {
-                    let mut acc: i64 = 0;
-                    for i in 0..a.len() {
-                        acc += a[i] * b[i];
-                    }
-                    return acc;
-                }
-            "#,
-            harness_main: r#"
-                fn main() {
-                    let a: Vec<i64> = (1..=64).collect();
-                    let b: Vec<i64> = (1..=64).map(|x| x * 3 - 5).collect();
-                    println!("{}", dot_i64(&a, &b));
-                }
-            "#,
-        },
-        CompatCase {
-            name: "scale_copy_i64",
-            ruttl_kernel: r#"
-                #[requires(input.len() == output.len())]
-                #[total]
-                pub fn scale_copy(input: &[i64], output: &mut [i64], factor: i64) {
-                    for i in 0..input.len() {
-                        output[i] = input[i] * factor;
-                    }
-                }
-            "#,
-            harness_main: r#"
-                fn main() {
-                    let input: Vec<i64> = (0..32).map(|x| x - 10).collect();
-                    let mut out = vec![0i64; 32];
-                    scale_copy(&input, &mut out, 7);
-                    let sum: i64 = out.iter().sum();
-                    println!("{}", sum);
-                }
-            "#,
-        },
-        CompatCase {
-            name: "algebraic_identities",
-            ruttl_kernel: r#"
-                #[total]
-                pub fn compute(x: i64, y: i64) -> i64 {
-                    let a: i64 = x + 0;
-                    let b: i64 = y * 1;
-                    let c: i64 = x * 0;
-                    let d: i64 = 10 + 32;
-                    return a + b + c + d;
-                }
-            "#,
-            harness_main: r#"
-                fn main() {
-                    println!("{} {}", compute(15, 27), compute(-100, 58));
-                }
-            "#,
-        },
-    ];
-
-    let mut passed = 0usize;
-    let mut results = Vec::new();
-    let tmp_dir = std::env::temp_dir().join("ruttl_compat_cli");
-    let _ = std::fs::create_dir_all(&tmp_dir);
-
-    for case in &cases {
-        let base_art = compile_source(
-            case.ruttl_kernel,
-            &CompileOptions {
-                opt_level: 0,
-                verify: false,
-                crate_type: CrateType::Bin,
-                output_path: None,
-                use_unchecked: false,
-                target_cpu: None,
-            },
-        );
-        let opt_art = compile_source(
-            case.ruttl_kernel,
-            &CompileOptions {
-                opt_level: 3,
-                verify: true,
-                crate_type: CrateType::Bin,
-                output_path: None,
-                use_unchecked: true,
-                target_cpu: None,
-            },
-        );
-
-        let ok = match (base_art, opt_art) {
-            (Ok(b), Ok(o)) => {
-                let base_bin = tmp_dir.join(format!("{}_base", case.name));
-                let opt_bin = tmp_dir.join(format!("{}_ruttl", case.name));
-                let base_src = format!("{}\n{}", b.emitted_rust, case.harness_main);
-                let opt_src = format!("{}\n{}", o.emitted_rust, case.harness_main);
-
-                let c1 = compile_rust_with_rustc(&base_src, &base_bin, CrateType::Bin, 2, None);
-                let c2 = compile_rust_with_rustc(&opt_src, &opt_bin, CrateType::Bin, 3, None);
-                let res = match (c1, c2) {
-                    (Ok(()), Ok(())) => {
-                        let out1 = Command::new(&base_bin).output();
-                        let out2 = Command::new(&opt_bin).output();
-                        match (out1, out2) {
-                            (Ok(o1), Ok(o2)) => {
-                                o1.status.success() && o2.status.success() && o1.stdout == o2.stdout
-                            }
-                            _ => false,
-                        }
-                    }
-                    _ => false,
-                };
-                let _ = std::fs::remove_file(&base_bin);
-                let _ = std::fs::remove_file(&opt_bin);
-                res
-            }
-            _ => false,
-        };
-
-        if ok {
-            passed += 1;
-        }
-        results.push((case.name, ok));
-    }
+    let report = run_differential_corpus(shared_compat_corpus());
 
     if json {
-        print!(
-            "{{\"passed\": {passed}, \"total\": {}, \"cases\": [",
-            cases.len()
-        );
-        for (idx, (name, ok)) in results.iter().enumerate() {
-            let comma = if idx + 1 < results.len() { ", " } else { "" };
-            print!("{{\"name\": \"{name}\", \"passed\": {ok}}}{comma}");
-        }
-        println!("]}}");
+        println!("{}", report.to_json());
     } else {
-        for (name, ok) in &results {
-            println!("compat [{name}]: {}", if *ok { "PASS" } else { "FAIL" });
-        }
-        println!(
-            "summary: {passed}/{} differential compatibility cases passed",
-            cases.len()
-        );
+        print!("{}", report.to_text());
     }
 
-    if passed == cases.len() {
+    if report.all_non_xfail_passed() {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
