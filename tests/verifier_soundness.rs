@@ -1,4 +1,8 @@
-use ruttl_codegen::emit_rust;
+use std::process::Command;
+
+use ruttl_codegen::{
+    compile_rust_with_rustc, compile_source, emit_rust, CompileOptions, CrateType,
+};
 use ruttl_frontend::parse_source;
 use ruttl_mir::{optimize_program, Lowerer, MirStmt, OptConfig, Rvalue};
 use ruttl_verifier::{verify_program, VerificationKind};
@@ -107,6 +111,256 @@ fn verifier_proves_arithmetic_postcondition() {
     let mir = Lowerer::lower_program(&ast);
     let report = verify_program(&mir);
     assert!(report.is_ok(), "errors: {:?}", report.functions);
+}
+
+#[test]
+fn boundary_assert_emitted_and_panics_safely_on_contract_violation() {
+    let src = r#"
+        #[requires(a.len() == b.len())]
+        #[total]
+        pub fn dot_unchecked_boundary(a: &[i64], b: &[i64]) -> i64 {
+            let mut acc: i64 = 0;
+            for i in 0..a.len() {
+                acc += a[i] * b[i];
+            }
+            return acc;
+        }
+    "#;
+
+    let unchecked_art = compile_source(
+        src,
+        &CompileOptions {
+            opt_level: 3,
+            verify: true,
+            crate_type: CrateType::Lib,
+            output_path: None,
+            use_unchecked: true,
+        },
+    )
+    .expect("unchecked compilation should succeed");
+
+    let checked_art = compile_source(
+        src,
+        &CompileOptions {
+            opt_level: 3,
+            verify: true,
+            crate_type: CrateType::Lib,
+            output_path: None,
+            use_unchecked: false,
+        },
+    )
+    .expect("checked compilation should succeed");
+
+    // Both unchecked and checked modes must emit the entry boundary assertion.
+    assert!(
+        unchecked_art.emitted_rust.contains("assert!("),
+        "expected boundary assert! in unchecked mode:\n{}",
+        unchecked_art.emitted_rust
+    );
+    assert!(
+        unchecked_art.emitted_rust.contains("contract violation:"),
+        "expected contract violation message in unchecked mode:\n{}",
+        unchecked_art.emitted_rust
+    );
+    assert!(
+        unchecked_art.emitted_rust.contains("get_unchecked"),
+        "expected unchecked inner-loop indexing:\n{}",
+        unchecked_art.emitted_rust
+    );
+    assert!(
+        checked_art.emitted_rust.contains("assert!("),
+        "expected boundary assert! in checked mode:\n{}",
+        checked_art.emitted_rust
+    );
+    assert_eq!(unchecked_art.opt_stats.bounds_checks_total, 2);
+    assert_eq!(unchecked_art.opt_stats.bounds_checks_eliminated, 2);
+
+    let tmp_dir = std::env::temp_dir().join("ruttl_soundness_tests");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Verify valid equal-length call succeeds.
+    let ok_bin = tmp_dir.join("boundary_ok_bin");
+    let ok_src = format!(
+        "{}\nfn main() {{ println!(\"{{}}\", dot_unchecked_boundary(&[1, 2, 3], &[4, 5, 6])); }}\n",
+        unchecked_art.emitted_rust
+    );
+    compile_rust_with_rustc(&ok_src, &ok_bin, CrateType::Bin, 3)
+        .expect("ok harness should compile");
+    let ok_out = Command::new(&ok_bin)
+        .output()
+        .expect("ok harness should run");
+    let _ = std::fs::remove_file(&ok_bin);
+    assert!(ok_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&ok_out.stdout).trim(), "32");
+
+    // Verify mismatched-length call panics safely at the boundary contract check.
+    let panic_bin = tmp_dir.join("boundary_panic_bin");
+    let panic_src = format!(
+        "{}\nfn main() {{ let _ = dot_unchecked_boundary(&[1, 2, 3], &[4, 5]); }}\n",
+        unchecked_art.emitted_rust
+    );
+    compile_rust_with_rustc(&panic_src, &panic_bin, CrateType::Bin, 3)
+        .expect("panic harness should compile");
+    let panic_out = Command::new(&panic_bin)
+        .output()
+        .expect("panic harness should run");
+    let _ = std::fs::remove_file(&panic_bin);
+    assert!(
+        !panic_out.status.success(),
+        "expected contract violation panic on mismatched slices"
+    );
+    let stderr = String::from_utf8_lossy(&panic_out.stderr);
+    assert!(
+        stderr.contains("contract violation:"),
+        "expected contract violation message in stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn signed_index_without_non_negative_contract_stays_checked() {
+    let src = r#"
+        #[requires(idx < a.len())]
+        pub fn signed_neg_index(a: &[i64], idx: i64) -> i64 {
+            return a[idx];
+        }
+    "#;
+    let ast = parse_source(src).unwrap();
+    let mut mir = Lowerer::lower_program(&ast);
+    let stats = optimize_program(&mut mir, OptConfig::for_level(3));
+    let report = verify_program(&mir);
+
+    assert_eq!(stats.bounds_checks_total, 1);
+    assert_eq!(stats.bounds_checks_eliminated, 0);
+    assert!(report.is_ok(), "errors: {:?}", report.functions);
+    assert_eq!(report.total_verified_unchecked(), 0);
+    assert_eq!(report.functions[0].checked_accesses, 1);
+
+    let has_checked_read = mir.functions[0].body.iter().any(|stmt| {
+        matches!(
+            stmt,
+            MirStmt::Let {
+                rvalue: Rvalue::IndexRead { checked: true, .. },
+                ..
+            }
+        )
+    });
+    assert!(has_checked_read, "expected IndexRead to stay checked=true");
+
+    let emitted = emit_rust(&mir, true);
+    assert!(
+        !emitted.contains("get_unchecked"),
+        "must not emit get_unchecked for unproven signed index:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("a[idx]"),
+        "expected safe indexing:\n{emitted}"
+    );
+}
+
+#[test]
+fn verifier_rejects_tampered_signed_index_without_non_negative_proof() {
+    let src = r#"
+        #[requires(idx < a.len())]
+        pub fn signed_neg_index(a: &[i64], idx: i64) -> i64 {
+            return a[idx];
+        }
+    "#;
+    let ast = parse_source(src).unwrap();
+    let mut mir = Lowerer::lower_program(&ast);
+    let _ = optimize_program(&mut mir, OptConfig::for_level(3));
+
+    // Tamper MIR to mark the signed index read unchecked without an idx >= 0 proof.
+    for stmt in &mut mir.functions[0].body {
+        if let MirStmt::Let {
+            rvalue: Rvalue::IndexRead { checked, .. },
+            ..
+        } = stmt
+        {
+            *checked = false;
+        }
+    }
+
+    let report = verify_program(&mir);
+    assert!(!report.is_ok());
+    assert!(report.functions[0]
+        .errors
+        .iter()
+        .any(|e| e.kind == VerificationKind::BoundsSoundness));
+}
+
+#[test]
+fn signed_index_with_non_negative_contract_is_verified_and_unchecked() {
+    for contract in [
+        "#[requires(idx >= 0 && idx < a.len())]",
+        "#[requires(idx > -1 && idx < a.len())]",
+    ] {
+        let src = format!(
+            r#"
+            {contract}
+            pub fn signed_checked_index(a: &[i64], idx: i64) -> i64 {{
+                return a[idx];
+            }}
+        "#
+        );
+        let ast = parse_source(&src).unwrap();
+        let mut mir = Lowerer::lower_program(&ast);
+        let stats = optimize_program(&mut mir, OptConfig::for_level(3));
+        let report = verify_program(&mir);
+
+        assert_eq!(stats.bounds_checks_total, 1, "contract: {contract}");
+        assert_eq!(stats.bounds_checks_eliminated, 1, "contract: {contract}");
+        assert!(
+            report.is_ok(),
+            "contract: {contract}, errors: {:?}",
+            report.functions
+        );
+        assert_eq!(report.total_verified_unchecked(), 1, "contract: {contract}");
+
+        let emitted = emit_rust(&mir, true);
+        assert!(
+            emitted.contains("assert!("),
+            "expected entry assert! for {contract}:\n{emitted}"
+        );
+        assert!(
+            emitted.contains("get_unchecked"),
+            "expected get_unchecked for {contract}:\n{emitted}"
+        );
+    }
+}
+
+#[test]
+fn contract_assertion_lowering_handles_all_expression_kinds() {
+    let src = r#"
+        #[requires(!flag && a.len() >= 1 && (n as usize) <= a.len() && x >= -1 && scale > 0.0 && true)]
+        pub fn complex_contract(a: &[i64], n: i64, x: i64, scale: f64, flag: bool) -> i64 {
+            return a[0];
+        }
+    "#;
+    let art = compile_source(
+        src,
+        &CompileOptions {
+            opt_level: 3,
+            verify: true,
+            crate_type: CrateType::Lib,
+            output_path: None,
+            use_unchecked: true,
+        },
+    )
+    .expect("complex contract should compile");
+
+    assert!(art.emitted_rust.contains("assert!("));
+    assert!(art.emitted_rust.contains("(!flag)"));
+    assert!(art.emitted_rust.contains("(n as usize)"));
+    assert!(art.emitted_rust.contains("(-1)"));
+    assert!(art.emitted_rust.contains("0.0"));
+    assert!(art.emitted_rust.contains("true"));
+
+    let tmp_lib = std::env::temp_dir()
+        .join("ruttl_soundness_tests")
+        .join("complex_contract.rlib");
+    compile_rust_with_rustc(&art.emitted_rust, &tmp_lib, CrateType::Lib, 2)
+        .expect("emitted complex contract should compile with rustc");
+    let _ = std::fs::remove_file(&tmp_lib);
 }
 
 fn force_all_unchecked(stmts: &mut [MirStmt]) {
