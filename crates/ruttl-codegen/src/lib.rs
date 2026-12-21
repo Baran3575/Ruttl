@@ -47,7 +47,6 @@ mod tests {
     fn compiles_verified_kernel_to_native_lib() {
         let src = r#"
             #[requires(a.len() == b.len())]
-            #[total]
             pub fn dot_i64(a: &[i64], b: &[i64]) -> i64 {
                 let mut acc: i64 = 0;
                 for i in 0..a.len() {
@@ -78,7 +77,6 @@ mod tests {
     fn simd_dot_product_emits_unrolled_and_matches_across_lengths() {
         let src = r#"
             #[requires(a.len() == b.len())]
-            #[total]
             pub fn dot_i64(a: &[i64], b: &[i64]) -> i64 {
                 let mut acc: i64 = 17;
                 for i in 0..a.len() {
@@ -118,7 +116,6 @@ mod tests {
     #[test]
     fn simd_sum_reduction_emits_unrolled_and_matches_across_lengths() {
         let src = r#"
-            #[total]
             pub fn sum_i64(a: &[i64]) -> i64 {
                 let mut acc: i64 = 0;
                 for i in 0..a.len() {
@@ -197,7 +194,6 @@ mod tests {
     fn simd_elementwise_map_emits_unrolled_and_matches_across_lengths() {
         let src = r#"
             #[requires(input.len() == output.len())]
-            #[total]
             pub fn scale_copy(input: &[i64], output: &mut [i64], factor: i64) {
                 for i in 0..input.len() {
                     output[i] = input[i] * factor;
@@ -243,7 +239,6 @@ mod tests {
     fn simd_width_8_unrolls_eight_lanes_and_matches_scalar() {
         let src = r#"
             #[requires(a.len() == b.len())]
-            #[total]
             pub fn dot8(a: &[i64], b: &[i64]) -> i64 {
                 let mut acc: i64 = 0;
                 for i in 0..a.len() {
@@ -307,7 +302,6 @@ mod tests {
     fn unchecked_disabled_keeps_checked_scalar_loop() {
         let src = r#"
             #[requires(a.len() == b.len())]
-            #[total]
             pub fn dot_i64(a: &[i64], b: &[i64]) -> i64 {
                 let mut acc: i64 = 0;
                 for i in 0..a.len() {
@@ -330,7 +324,6 @@ mod tests {
     fn compiles_with_target_cpu_native() {
         let src = r#"
             #[requires(a.len() == b.len())]
-            #[total]
             pub fn dot_i64(a: &[i64], b: &[i64]) -> i64 {
                 let mut acc: i64 = 0;
                 for i in 0..a.len() {
@@ -375,7 +368,6 @@ mod tests {
     #[test]
     fn unsupported_loop_pattern_falls_back_to_scalar() {
         let src = r#"
-            #[total]
             pub fn conditional_sum(a: &[i64]) -> i64 {
                 let mut acc: i64 = 0;
                 for i in 0..a.len() {
