@@ -21,6 +21,7 @@ pub struct CompileOptions {
     pub crate_type: CrateType,
     pub output_path: Option<PathBuf>,
     pub use_unchecked: bool,
+    pub target_cpu: Option<String>,
 }
 
 impl Default for CompileOptions {
@@ -31,6 +32,7 @@ impl Default for CompileOptions {
             crate_type: CrateType::Lib,
             output_path: None,
             use_unchecked: true,
+            target_cpu: None,
         }
     }
 }
@@ -97,7 +99,13 @@ pub fn compile_source(source: &str, opts: &CompileOptions) -> Result<CompileArti
     let mut compiled_output = None;
     if let Some(out_path) = &opts.output_path {
         let t5 = Instant::now();
-        compile_rust_with_rustc(&emitted_rust, out_path, opts.crate_type, opts.opt_level)?;
+        compile_rust_with_rustc(
+            &emitted_rust,
+            out_path,
+            opts.crate_type,
+            opts.opt_level,
+            opts.target_cpu.as_deref(),
+        )?;
         timings.rustc_us = t5.elapsed().as_micros();
         compiled_output = Some(out_path.clone());
     }
@@ -120,6 +128,7 @@ pub fn compile_rust_with_rustc(
     output_path: &Path,
     crate_type: CrateType,
     opt_level: u8,
+    target_cpu: Option<&str>,
 ) -> Result<(), String> {
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -155,14 +164,18 @@ pub fn compile_rust_with_rustc(
         CrateType::Lib => "lib",
     };
 
-    let output = Command::new("rustc")
-        .arg("--edition=2021")
+    let mut cmd = Command::new("rustc");
+    cmd.arg("--edition=2021")
         .arg("--crate-name")
         .arg(&crate_name)
         .arg("--crate-type")
         .arg(ct)
         .arg("-C")
-        .arg(format!("opt-level={}", opt_level.min(3)))
+        .arg(format!("opt-level={}", opt_level.min(3)));
+    if let Some(cpu) = target_cpu.filter(|s| !s.is_empty()) {
+        cmd.arg("-C").arg(format!("target-cpu={cpu}"));
+    }
+    let output = cmd
         .arg(&tmp_rs)
         .arg("-o")
         .arg(output_path)

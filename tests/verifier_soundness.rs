@@ -135,6 +135,7 @@ fn boundary_assert_emitted_and_panics_safely_on_contract_violation() {
             crate_type: CrateType::Lib,
             output_path: None,
             use_unchecked: true,
+            target_cpu: None,
         },
     )
     .expect("unchecked compilation should succeed");
@@ -147,6 +148,7 @@ fn boundary_assert_emitted_and_panics_safely_on_contract_violation() {
             crate_type: CrateType::Lib,
             output_path: None,
             use_unchecked: false,
+            target_cpu: None,
         },
     )
     .expect("checked compilation should succeed");
@@ -184,7 +186,7 @@ fn boundary_assert_emitted_and_panics_safely_on_contract_violation() {
         "{}\nfn main() {{ println!(\"{{}}\", dot_unchecked_boundary(&[1, 2, 3], &[4, 5, 6])); }}\n",
         unchecked_art.emitted_rust
     );
-    compile_rust_with_rustc(&ok_src, &ok_bin, CrateType::Bin, 3)
+    compile_rust_with_rustc(&ok_src, &ok_bin, CrateType::Bin, 3, None)
         .expect("ok harness should compile");
     let ok_out = Command::new(&ok_bin)
         .output()
@@ -199,7 +201,7 @@ fn boundary_assert_emitted_and_panics_safely_on_contract_violation() {
         "{}\nfn main() {{ let _ = dot_unchecked_boundary(&[1, 2, 3], &[4, 5]); }}\n",
         unchecked_art.emitted_rust
     );
-    compile_rust_with_rustc(&panic_src, &panic_bin, CrateType::Bin, 3)
+    compile_rust_with_rustc(&panic_src, &panic_bin, CrateType::Bin, 3, None)
         .expect("panic harness should compile");
     let panic_out = Command::new(&panic_bin)
         .output()
@@ -344,6 +346,7 @@ fn contract_assertion_lowering_handles_all_expression_kinds() {
             crate_type: CrateType::Lib,
             output_path: None,
             use_unchecked: true,
+            target_cpu: None,
         },
     )
     .expect("complex contract should compile");
@@ -358,7 +361,7 @@ fn contract_assertion_lowering_handles_all_expression_kinds() {
     let tmp_lib = std::env::temp_dir()
         .join("ruttl_soundness_tests")
         .join("complex_contract.rlib");
-    compile_rust_with_rustc(&art.emitted_rust, &tmp_lib, CrateType::Lib, 2)
+    compile_rust_with_rustc(&art.emitted_rust, &tmp_lib, CrateType::Lib, 2, None)
         .expect("emitted complex contract should compile with rustc");
     let _ = std::fs::remove_file(&tmp_lib);
 }
