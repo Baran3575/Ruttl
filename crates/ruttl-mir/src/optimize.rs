@@ -206,17 +206,20 @@ fn simplify_rvalue(rv: &mut Rvalue, stats: &mut OptStats) {
     }
 }
 
-/// Relational bounds knowledge extracted from contracts and loop headers.
+/// Relational bounds knowledge extracted from contracts, local aliases, and loop headers.
 #[derive(Debug, Clone, Default)]
 struct BoundsEnv {
     /// Slices known to have equal lengths: slice -> set of equal-length slices
     equal_lens: HashMap<String, HashSet<String>>,
-    /// Variables proven to satisfy `var >= 0` (unsigned params, loop headers, or explicit contracts)
-    non_negative_vars: HashSet<String>,
-    /// Variables proven to satisfy `var < slice.len()`
-    lt_slice_len: HashMap<String, HashSet<String>>,
-    /// Constant upper bounds on slice lengths: slice -> known minimum length
+    /// Proven constant lower bounds: var -> lo meaning `var >= lo`
+    lower_bounds: HashMap<String, i64>,
+    /// Variables proven to satisfy `var + hi_offset < slice.len()`:
+    /// var -> (slice -> hi_offset). Larger `hi_offset` is a tighter upper bound.
+    lt_slice_len_offsets: HashMap<String, HashMap<String, i64>>,
+    /// Constant lower bounds on slice lengths: slice -> known minimum length
     min_slice_len: HashMap<String, i64>,
+    /// Local variables known to equal `slice.len() + offset`: var -> (slice, offset)
+    slice_len_offsets: HashMap<String, (String, i64)>,
 }
 
 impl BoundsEnv {
@@ -224,7 +227,7 @@ impl BoundsEnv {
         let mut env = Self::default();
         for param in params {
             if is_unsigned_int_type(&param.ty) {
-                env.non_negative_vars.insert(param.name.clone());
+                env.set_lower_bound(&param.name, 0);
             }
         }
         for c in contracts {
@@ -253,9 +256,9 @@ impl BoundsEnv {
                 if let (Some(a), Some(b)) = (extract_slice_len(lhs), extract_slice_len(rhs)) {
                     self.add_equal_len(&a, &b);
                 } else if let (ExprKind::Ident(var), Some(k)) = (&lhs.kind, extract_int_lit(rhs)) {
-                    if k >= 0 {
-                        self.non_negative_vars.insert(var.clone());
-                    }
+                    self.set_lower_bound(var, k);
+                } else if let (Some(k), ExprKind::Ident(var)) = (extract_int_lit(lhs), &rhs.kind) {
+                    self.set_lower_bound(var, k);
                 }
             }
             ExprKind::Binary {
@@ -264,10 +267,10 @@ impl BoundsEnv {
                 rhs,
             } => {
                 if let (ExprKind::Ident(var), Some(slice)) = (&lhs.kind, extract_slice_len(rhs)) {
-                    self.mark_lt_slice_len(var, &slice);
+                    self.mark_lt_slice_len_offset(var, &slice, 0);
                 } else if let (Some(k), ExprKind::Ident(var)) = (extract_int_lit(lhs), &rhs.kind) {
-                    if k >= -1 {
-                        self.non_negative_vars.insert(var.clone());
+                    if let Some(lo) = k.checked_add(1) {
+                        self.set_lower_bound(var, lo);
                     }
                 }
             }
@@ -277,9 +280,7 @@ impl BoundsEnv {
                 rhs,
             } => {
                 if let (Some(k), ExprKind::Ident(var)) = (extract_int_lit(lhs), &rhs.kind) {
-                    if k >= 0 {
-                        self.non_negative_vars.insert(var.clone());
-                    }
+                    self.set_lower_bound(var, k);
                 }
             }
             ExprKind::Binary {
@@ -291,9 +292,7 @@ impl BoundsEnv {
                     let entry = self.min_slice_len.entry(slice).or_insert(0);
                     *entry = (*entry).max(k);
                 } else if let (ExprKind::Ident(var), Some(k)) = (&lhs.kind, extract_int_lit(rhs)) {
-                    if k >= 0 {
-                        self.non_negative_vars.insert(var.clone());
-                    }
+                    self.set_lower_bound(var, k);
                 }
             }
             ExprKind::Binary {
@@ -305,13 +304,20 @@ impl BoundsEnv {
                     let entry = self.min_slice_len.entry(slice).or_insert(0);
                     *entry = (*entry).max(k.saturating_add(1));
                 } else if let (ExprKind::Ident(var), Some(k)) = (&lhs.kind, extract_int_lit(rhs)) {
-                    if k >= -1 {
-                        self.non_negative_vars.insert(var.clone());
+                    if let Some(lo) = k.checked_add(1) {
+                        self.set_lower_bound(var, lo);
                     }
                 }
             }
             _ => {}
         }
+    }
+
+    fn set_lower_bound(&mut self, var: &str, lo: i64) {
+        self.lower_bounds
+            .entry(var.to_string())
+            .and_modify(|cur| *cur = (*cur).max(lo))
+            .or_insert(lo);
     }
 
     fn add_equal_len(&mut self, a: &str, b: &str) {
@@ -329,26 +335,210 @@ impl BoundsEnv {
         }
     }
 
-    fn mark_lt_slice_len(&mut self, var: &str, slice: &str) {
+    fn min_len(&self, slice: &str) -> i64 {
+        let mut min_v = self.min_slice_len.get(slice).copied().unwrap_or(0).max(0);
+        if let Some(eqs) = self.equal_lens.get(slice) {
+            for eq_s in eqs {
+                if let Some(&v) = self.min_slice_len.get(eq_s) {
+                    min_v = min_v.max(v);
+                }
+            }
+        }
+        min_v
+    }
+
+    fn mark_lt_slice_len_offset(&mut self, var: &str, slice: &str, hi_offset: i64) {
         let mut targets = HashSet::new();
         targets.insert(slice.to_string());
         if let Some(eqs) = self.equal_lens.get(slice) {
             targets.extend(eqs.iter().cloned());
         }
-        self.lt_slice_len
+        let entry = self
+            .lt_slice_len_offsets
             .entry(var.to_string())
-            .or_default()
-            .extend(targets);
+            .or_default();
+        for target in targets {
+            entry
+                .entry(target)
+                .and_modify(|cur| *cur = (*cur).max(hi_offset))
+                .or_insert(hi_offset);
+        }
     }
 
-    fn mark_in_bounds(&mut self, var: &str, slice: &str) {
-        self.non_negative_vars.insert(var.to_string());
-        self.mark_lt_slice_len(var, slice);
+    fn get_slice_len_offset(&self, var: &str) -> Option<(&str, i64)> {
+        self.slice_len_offsets
+            .get(var)
+            .map(|(slice, off)| (slice.as_str(), *off))
+    }
+
+    fn derive_slice_len_offset(&self, rvalue: &Rvalue) -> Option<(String, i64)> {
+        match rvalue {
+            Rvalue::SliceLen(slice) => Some((slice.clone(), 0)),
+            Rvalue::Use(Operand::Var(src)) => self.slice_len_offsets.get(src).cloned(),
+            Rvalue::Binary {
+                op: BinOp::Add,
+                lhs: Operand::Var(src),
+                rhs: Operand::ConstInt(c, _),
+            }
+            | Rvalue::Binary {
+                op: BinOp::Add,
+                lhs: Operand::ConstInt(c, _),
+                rhs: Operand::Var(src),
+            } => {
+                let (slice, off) = self.slice_len_offsets.get(src)?;
+                let c = i64::try_from(*c).ok()?;
+                let new_off = off.checked_add(c)?;
+                Some((slice.clone(), new_off))
+            }
+            Rvalue::Binary {
+                op: BinOp::Sub,
+                lhs: Operand::Var(src),
+                rhs: Operand::ConstInt(c, _),
+            } => {
+                let (slice, off) = self.slice_len_offsets.get(src)?;
+                let c = i64::try_from(*c).ok()?;
+                let new_off = off.checked_sub(c)?;
+                Some((slice.clone(), new_off))
+            }
+            _ => None,
+        }
+    }
+
+    fn derive_lower_bound(&self, rvalue: &Rvalue) -> Option<i64> {
+        match rvalue {
+            Rvalue::Use(Operand::ConstInt(k, _)) => i64::try_from(*k).ok(),
+            Rvalue::Use(Operand::Var(src)) => self.lower_bounds.get(src).copied(),
+            Rvalue::SliceLen(slice) => Some(self.min_len(slice)),
+            Rvalue::Binary {
+                op: BinOp::Add,
+                lhs: Operand::Var(src),
+                rhs: Operand::ConstInt(c, _),
+            }
+            | Rvalue::Binary {
+                op: BinOp::Add,
+                lhs: Operand::ConstInt(c, _),
+                rhs: Operand::Var(src),
+            } => {
+                let lo = *self.lower_bounds.get(src)?;
+                let c = i64::try_from(*c).ok()?;
+                lo.checked_add(c)
+            }
+            Rvalue::Binary {
+                op: BinOp::Sub,
+                lhs: Operand::Var(src),
+                rhs: Operand::ConstInt(c, _),
+            } => {
+                let lo = *self.lower_bounds.get(src)?;
+                let c = i64::try_from(*c).ok()?;
+                lo.checked_sub(c)
+            }
+            _ => None,
+        }
+    }
+
+    fn derive_lt_slice_len_offsets(&self, rvalue: &Rvalue) -> Vec<(String, i64)> {
+        match rvalue {
+            Rvalue::Use(Operand::Var(src)) => self
+                .lt_slice_len_offsets
+                .get(src)
+                .map(|m| m.iter().map(|(s, &off)| (s.clone(), off)).collect())
+                .unwrap_or_default(),
+            Rvalue::Binary {
+                op: BinOp::Add,
+                lhs: Operand::Var(src),
+                rhs: Operand::ConstInt(c, _),
+            }
+            | Rvalue::Binary {
+                op: BinOp::Add,
+                lhs: Operand::ConstInt(c, _),
+                rhs: Operand::Var(src),
+            } => {
+                let Ok(c) = i64::try_from(*c) else {
+                    return Vec::new();
+                };
+                let Some(src_offsets) = self.lt_slice_len_offsets.get(src) else {
+                    return Vec::new();
+                };
+                let src_lo = self.lower_bounds.get(src).copied();
+                let mut out = Vec::new();
+                for (slice, &hi_offset) in src_offsets {
+                    let Some(new_hi) = hi_offset.checked_sub(c) else {
+                        continue;
+                    };
+                    let safe = if c == 0 {
+                        true
+                    } else if c > 0 {
+                        src_lo.is_some_and(|lo| lo >= 0) && new_hi >= 0
+                    } else {
+                        src_lo
+                            .and_then(|lo| lo.checked_add(c))
+                            .is_some_and(|l| l >= 0)
+                    };
+                    if safe {
+                        out.push((slice.clone(), new_hi));
+                    }
+                }
+                out
+            }
+            Rvalue::Binary {
+                op: BinOp::Sub,
+                lhs: Operand::Var(src),
+                rhs: Operand::ConstInt(c, _),
+            } => {
+                let Ok(c) = i64::try_from(*c) else {
+                    return Vec::new();
+                };
+                let Some(src_offsets) = self.lt_slice_len_offsets.get(src) else {
+                    return Vec::new();
+                };
+                let src_lo = self.lower_bounds.get(src).copied();
+                let mut out = Vec::new();
+                for (slice, &hi_offset) in src_offsets {
+                    let Some(new_hi) = hi_offset.checked_add(c) else {
+                        continue;
+                    };
+                    let safe = if c == 0 {
+                        true
+                    } else if c > 0 {
+                        src_lo
+                            .and_then(|lo| lo.checked_sub(c))
+                            .is_some_and(|l| l >= 0)
+                    } else {
+                        src_lo.is_some_and(|lo| lo >= 0) && new_hi >= 0
+                    };
+                    if safe {
+                        out.push((slice.clone(), new_hi));
+                    }
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn apply_rvalue_binding(&mut self, target: &str, rvalue: &Rvalue) {
+        let derived_slice_len = self.derive_slice_len_offset(rvalue);
+        let derived_lower = self.derive_lower_bound(rvalue);
+        let derived_upper_offsets = self.derive_lt_slice_len_offsets(rvalue);
+
+        self.invalidate_var(target);
+
+        if let Some((slice, offset)) = derived_slice_len {
+            self.slice_len_offsets
+                .insert(target.to_string(), (slice, offset));
+        }
+        if let Some(lo) = derived_lower {
+            self.set_lower_bound(target, lo);
+        }
+        for (slice, hi_offset) in derived_upper_offsets {
+            self.mark_lt_slice_len_offset(target, &slice, hi_offset);
+        }
     }
 
     fn invalidate_var(&mut self, var: &str) {
-        self.non_negative_vars.remove(var);
-        self.lt_slice_len.remove(var);
+        self.lower_bounds.remove(var);
+        self.lt_slice_len_offsets.remove(var);
+        self.slice_len_offsets.remove(var);
     }
 
     fn join(&self, other: &Self) -> Self {
@@ -362,18 +552,24 @@ impl BoundsEnv {
             }
         }
 
-        let non_negative_vars: HashSet<String> = self
-            .non_negative_vars
-            .intersection(&other.non_negative_vars)
-            .cloned()
-            .collect();
+        let mut lower_bounds = HashMap::new();
+        for (var, &lo_a) in &self.lower_bounds {
+            if let Some(&lo_b) = other.lower_bounds.get(var) {
+                lower_bounds.insert(var.clone(), lo_a.min(lo_b));
+            }
+        }
 
-        let mut lt_slice_len = HashMap::new();
-        for (var, slices_a) in &self.lt_slice_len {
-            if let Some(slices_b) = other.lt_slice_len.get(var) {
-                let inter: HashSet<String> = slices_a.intersection(slices_b).cloned().collect();
-                if !inter.is_empty() {
-                    lt_slice_len.insert(var.clone(), inter);
+        let mut lt_slice_len_offsets = HashMap::new();
+        for (var, slices_a) in &self.lt_slice_len_offsets {
+            if let Some(slices_b) = other.lt_slice_len_offsets.get(var) {
+                let mut merged = HashMap::new();
+                for (slice, &off_a) in slices_a {
+                    if let Some(&off_b) = slices_b.get(slice) {
+                        merged.insert(slice.clone(), off_a.min(off_b));
+                    }
+                }
+                if !merged.is_empty() {
+                    lt_slice_len_offsets.insert(var.clone(), merged);
                 }
             }
         }
@@ -385,38 +581,56 @@ impl BoundsEnv {
             }
         }
 
+        let mut slice_len_offsets = HashMap::new();
+        for (var, val_a) in &self.slice_len_offsets {
+            if other.slice_len_offsets.get(var) == Some(val_a) {
+                slice_len_offsets.insert(var.clone(), val_a.clone());
+            }
+        }
+
         Self {
             equal_lens,
-            non_negative_vars,
-            lt_slice_len,
+            lower_bounds,
+            lt_slice_len_offsets,
             min_slice_len,
+            slice_len_offsets,
         }
+    }
+
+    fn max_lt_slice_len_offset(&self, var: &str, slice: &str) -> Option<i64> {
+        let offsets = self.lt_slice_len_offsets.get(var)?;
+        let mut best = offsets.get(slice).copied();
+        if let Some(eqs) = self.equal_lens.get(slice) {
+            for eq_s in eqs {
+                if let Some(&off) = offsets.get(eq_s) {
+                    best = Some(best.map_or(off, |cur| cur.max(off)));
+                }
+            }
+        }
+        best
     }
 
     fn prove_in_bounds(&self, slice: &str, index: &Operand) -> Option<String> {
         match index {
             Operand::Var(var) => {
-                if !self.non_negative_vars.contains(var) {
+                if !self.lower_bounds.get(var).is_some_and(|&lo| lo >= 0) {
                     return None;
                 }
-                if let Some(slices) = self.lt_slice_len.get(var) {
-                    let in_slice = slices.contains(slice)
-                        || self
-                            .equal_lens
-                            .get(slice)
-                            .is_some_and(|eqs| eqs.iter().any(|eq_s| slices.contains(eq_s)));
-                    if in_slice {
-                        return Some(format!("0 <= {var} < {slice}.len()"));
+                if let Some(hi_offset) = self.max_lt_slice_len_offset(var, slice) {
+                    if hi_offset >= 0 {
+                        if hi_offset == 0 {
+                            return Some(format!("0 <= {var} < {slice}.len()"));
+                        }
+                        return Some(format!("0 <= {var} && {var} + {hi_offset} < {slice}.len()"));
                     }
                 }
                 None
             }
             Operand::ConstInt(k, _) => {
                 if let Ok(k_i64) = i64::try_from(*k) {
-                    if let Some(&min_len) = self.min_slice_len.get(slice) {
-                        if k_i64 < min_len {
-                            return Some(format!("const {k} < {min_len} <= {slice}.len()"));
-                        }
+                    let min_len = self.min_len(slice);
+                    if k_i64 < min_len {
+                        return Some(format!("const {k} < {min_len} <= {slice}.len()"));
                     }
                 }
                 None
@@ -505,7 +719,7 @@ fn eliminate_bounds_checks(stmts: &mut [MirStmt], env: &mut BoundsEnv, stats: &m
                         *checked = false;
                     }
                 }
-                env.invalidate_var(name);
+                env.apply_rvalue_binding(name, rvalue);
                 last_eliminated = None;
             }
             MirStmt::Assign { dst, rvalue } => {
@@ -523,7 +737,7 @@ fn eliminate_bounds_checks(stmts: &mut [MirStmt], env: &mut BoundsEnv, stats: &m
                         *checked = false;
                     }
                 }
-                env.invalidate_var(dst);
+                env.apply_rvalue_binding(dst, rvalue);
                 last_eliminated = None;
             }
             MirStmt::IndexWrite {
@@ -546,9 +760,27 @@ fn eliminate_bounds_checks(stmts: &mut [MirStmt], env: &mut BoundsEnv, stats: &m
                 ..
             } => {
                 let mut inner_env = env.clone();
-                if matches!(start, Operand::ConstInt(0, _)) && !*inclusive {
-                    if let LoopBound::SliceLen(slice_name) = end {
-                        inner_env.mark_in_bounds(var, slice_name);
+                inner_env.invalidate_var(var);
+                if let Operand::ConstInt(lo, _) = start {
+                    if let Ok(lo) = i64::try_from(*lo) {
+                        inner_env.set_lower_bound(var, lo);
+                        let resolved_end = match end {
+                            LoopBound::SliceLen(slice_name) => Some((slice_name.clone(), 0i64)),
+                            LoopBound::Operand(Operand::Var(end_var)) => env
+                                .get_slice_len_offset(end_var)
+                                .map(|(s, o)| (s.to_string(), o)),
+                            _ => None,
+                        };
+                        if let Some((slice_name, end_offset)) = resolved_end {
+                            let hi_offset = if *inclusive {
+                                0i64.checked_sub(end_offset).and_then(|v| v.checked_sub(1))
+                            } else {
+                                0i64.checked_sub(end_offset)
+                            };
+                            if let Some(hi_offset) = hi_offset {
+                                inner_env.mark_lt_slice_len_offset(var, &slice_name, hi_offset);
+                            }
+                        }
                     }
                 }
                 let mut mutated = HashSet::new();

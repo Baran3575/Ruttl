@@ -319,10 +319,15 @@ pub struct ConstraintEnv {
     pub equal_lens: HashMap<String, HashSet<String>>,
     /// Variables proven to satisfy `var < slice.len()`.
     pub lt_slice_len: HashMap<String, HashSet<String>>,
+    /// Variables proven to satisfy `var + hi_offset < slice.len()`.
+    /// Maps `var -> (slice -> hi_offset)`. Larger `hi_offset` is a tighter upper bound.
+    pub lt_slice_len_offsets: HashMap<String, HashMap<String, i64>>,
     /// Proven minimum length of a slice (`slice.len() >= k`).
     pub min_slice_len: HashMap<String, i128>,
     /// Local/temporary variables known to equal `slice.len()`.
     pub slice_len_vars: HashMap<String, String>,
+    /// Local/temporary variables known to equal `slice.len() + offset`.
+    pub slice_len_offsets: HashMap<String, (String, i64)>,
     /// Local/temporary boolean variables bound to pure condition expressions.
     pub bool_exprs: HashMap<String, Expr>,
 }
@@ -375,11 +380,36 @@ impl ConstraintEnv {
     }
 
     pub fn set_slice_len_var(&mut self, var: impl Into<String>, slice: impl Into<String>) {
-        self.slice_len_vars.insert(var.into(), slice.into());
+        self.set_slice_len_offset(var, slice, 0);
+    }
+
+    pub fn set_slice_len_offset(
+        &mut self,
+        var: impl Into<String>,
+        slice: impl Into<String>,
+        offset: i64,
+    ) {
+        let var = var.into();
+        let slice = slice.into();
+        if offset == 0 {
+            self.slice_len_vars.insert(var.clone(), slice.clone());
+        } else {
+            self.slice_len_vars.remove(&var);
+        }
+        self.slice_len_offsets.insert(var, (slice, offset));
     }
 
     pub fn get_slice_len_var(&self, var: &str) -> Option<&str> {
         self.slice_len_vars.get(var).map(String::as_str)
+    }
+
+    pub fn get_slice_len_offset(&self, var: &str) -> Option<(&str, i64)> {
+        if let Some((slice, offset)) = self.slice_len_offsets.get(var) {
+            return Some((slice.as_str(), *offset));
+        }
+        self.slice_len_vars
+            .get(var)
+            .map(|slice| (slice.as_str(), 0))
     }
 
     pub fn set_bool_expr(&mut self, var: impl Into<String>, expr: Expr) {
@@ -393,9 +423,11 @@ impl ConstraintEnv {
     /// Invalidates all relational slice-bounds and interval knowledge for `var`.
     pub fn invalidate_var(&mut self, var: &str) {
         self.lt_slice_len.remove(var);
+        self.lt_slice_len_offsets.remove(var);
         self.intervals.remove(var);
         self.non_zero_vars.remove(var);
         self.slice_len_vars.remove(var);
+        self.slice_len_offsets.remove(var);
         self.bool_exprs.remove(var);
         self.bool_exprs
             .retain(|_, expr| !expr_mentions_ident(expr, var));
@@ -453,6 +485,21 @@ impl ConstraintEnv {
             }
         }
 
+        let mut lt_slice_len_offsets = HashMap::new();
+        for (var, slices_a) in &self.lt_slice_len_offsets {
+            if let Some(slices_b) = other.lt_slice_len_offsets.get(var) {
+                let mut merged = HashMap::new();
+                for (slice, &off_a) in slices_a {
+                    if let Some(&off_b) = slices_b.get(slice) {
+                        merged.insert(slice.clone(), off_a.min(off_b));
+                    }
+                }
+                if !merged.is_empty() {
+                    lt_slice_len_offsets.insert(var.clone(), merged);
+                }
+            }
+        }
+
         let mut min_slice_len = HashMap::new();
         for (slice, &len_a) in &self.min_slice_len {
             if let Some(&len_b) = other.min_slice_len.get(slice) {
@@ -464,6 +511,13 @@ impl ConstraintEnv {
         for (var, slice_a) in &self.slice_len_vars {
             if other.slice_len_vars.get(var) == Some(slice_a) {
                 slice_len_vars.insert(var.clone(), slice_a.clone());
+            }
+        }
+
+        let mut slice_len_offsets = HashMap::new();
+        for (var, val_a) in &self.slice_len_offsets {
+            if other.slice_len_offsets.get(var) == Some(val_a) {
+                slice_len_offsets.insert(var.clone(), val_a.clone());
             }
         }
 
@@ -481,8 +535,10 @@ impl ConstraintEnv {
             non_zero_vars,
             equal_lens,
             lt_slice_len,
+            lt_slice_len_offsets,
             min_slice_len,
             slice_len_vars,
+            slice_len_offsets,
             bool_exprs,
         }
     }
@@ -523,27 +579,79 @@ impl ConstraintEnv {
     }
 
     pub fn assert_var_lt_slice_len(&mut self, var: &str, slice: &str) {
+        self.assert_var_lt_slice_len_offset(var, slice, 0);
+    }
+
+    pub fn assert_var_lt_slice_len_offset(&mut self, var: &str, slice: &str, hi_offset: i64) {
         let mut targets = HashSet::new();
         targets.insert(slice.to_string());
         if let Some(eqs) = self.equal_lens.get(slice) {
             targets.extend(eqs.iter().cloned());
         }
-        self.lt_slice_len
+        let entry = self
+            .lt_slice_len_offsets
             .entry(var.to_string())
-            .or_default()
-            .extend(targets);
+            .or_default();
+        for target in &targets {
+            entry
+                .entry(target.clone())
+                .and_modify(|cur| *cur = (*cur).max(hi_offset))
+                .or_insert(hi_offset);
+        }
+        if hi_offset >= 0 {
+            self.lt_slice_len
+                .entry(var.to_string())
+                .or_default()
+                .extend(targets);
+        }
+    }
+
+    pub fn var_lt_slice_len_offset(&self, var: &str, slice: &str) -> Option<i64> {
+        let mut best: Option<i64> = None;
+        if let Some(offsets) = self.lt_slice_len_offsets.get(var) {
+            if let Some(&off) = offsets.get(slice) {
+                best = Some(off);
+            }
+            if let Some(group) = self.equal_lens.get(slice) {
+                for s in group {
+                    if let Some(&off) = offsets.get(s) {
+                        best = Some(best.map_or(off, |cur| cur.max(off)));
+                    }
+                }
+            }
+        }
+        if let Some(set) = self.lt_slice_len.get(var) {
+            let legacy_hit = set.contains(slice)
+                || self
+                    .equal_lens
+                    .get(slice)
+                    .is_some_and(|group| group.iter().any(|s| set.contains(s)));
+            if legacy_hit {
+                best = Some(best.map_or(0, |cur| cur.max(0)));
+            }
+        }
+        best
+    }
+
+    pub fn get_var_lt_slice_len_offsets(&self, var: &str) -> HashMap<String, i64> {
+        let mut out = self
+            .lt_slice_len_offsets
+            .get(var)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(set) = self.lt_slice_len.get(var) {
+            for slice in set {
+                out.entry(slice.clone())
+                    .and_modify(|cur| *cur = (*cur).max(0))
+                    .or_insert(0);
+            }
+        }
+        out
     }
 
     pub fn is_var_lt_slice_len(&self, var: &str, slice: &str) -> bool {
-        let Some(set) = self.lt_slice_len.get(var) else {
-            return false;
-        };
-        if set.contains(slice) {
-            return true;
-        }
-        self.equal_lens
-            .get(slice)
-            .is_some_and(|group| group.iter().any(|s| set.contains(s)))
+        self.var_lt_slice_len_offset(var, slice)
+            .is_some_and(|off| off >= 0)
     }
 
     pub fn assume_expr(&mut self, expr: &Expr) {
