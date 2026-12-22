@@ -3,8 +3,8 @@ pub mod lower;
 pub mod optimize;
 
 pub use ir::{
-    LoopBound, MirFunction, MirLocal, MirParam, MirProgram, MirStmt, Operand, Rvalue, SimdKind,
-    SimdPlan,
+    LoopBound, MirFunction, MirItemOrder, MirLocal, MirParam, MirPassthroughItem, MirProgram,
+    MirStmt, Operand, Rvalue, SimdKind, SimdPlan,
 };
 pub use lower::Lowerer;
 pub use optimize::{optimize_program, OptConfig, OptStats};
@@ -75,12 +75,19 @@ mod tests {
 
     #[test]
     fn does_not_fold_overflowing_constants_or_min_div_neg_one() {
-        use ruttl_frontend::ast::{BinOp, TypeRef};
+        use ruttl_frontend::ast::{BinOp, TypeRef, Visibility};
 
         let mut mir = MirProgram {
             functions: vec![MirFunction {
                 is_pub: true,
+                visibility: Visibility::Public,
+                is_const: false,
+                is_async: false,
+                is_unsafe: false,
+                abi: None,
                 name: "overflow_consts".to_string(),
+                generics: Vec::new(),
+                where_clause: Vec::new(),
                 params: Vec::new(),
                 ret_ty: TypeRef::Named("i64".to_string()),
                 contracts: Vec::new(),
@@ -129,6 +136,8 @@ mod tests {
                     MirStmt::Return(Some(Operand::Var("d".to_string()))),
                 ],
             }],
+            passthrough_items: Vec::new(),
+            item_order: Vec::new(),
         };
 
         let stats = optimize_program(

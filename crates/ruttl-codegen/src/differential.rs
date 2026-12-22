@@ -820,7 +820,7 @@ pub fn shared_compat_corpus() -> &'static [DifferentialCase] {
     &SHARED_COMPAT_CORPUS
 }
 
-static SHARED_COMPAT_CORPUS: [DifferentialCase; 15] = [
+static SHARED_COMPAT_CORPUS: [DifferentialCase; 19] = [
     // --- Existing consolidated i64 kernels ---
     DifferentialCase {
         name: "dot_product_i64",
@@ -1059,6 +1059,116 @@ static SHARED_COMPAT_CORPUS: [DifferentialCase; 15] = [
                 let a = [1i64, 2, 3, 4, 5];
                 let b = [10i64, 20, 30, 40, 50];
                 println!("{}", weighted_sum(&a, &b));
+            }
+        "#,
+        expected_failure: None,
+    },
+    // --- Hybrid passthrough & generic/ABI function coverage ---
+    DifferentialCase {
+        name: "struct_and_use_with_contract_kernel",
+        ruttl_kernel: r#"
+            use std::cmp::max;
+
+            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+            pub struct Pair {
+                pub left: i64,
+                pub right: i64,
+            }
+
+            impl Pair {
+                pub fn new(left: i64, right: i64) -> Self {
+                    Self { left, right }
+                }
+
+                pub fn larger(&self) -> i64 {
+                    max(self.left, self.right)
+                }
+            }
+
+            #[requires(a.len() == b.len())]
+            pub fn dot_with_bias(a: &[i64], b: &[i64], bias: i64) -> i64 {
+                let mut acc: i64 = bias;
+                for i in 0..a.len() {
+                    acc += a[i] * b[i];
+                }
+                return acc;
+            }
+        "#,
+        harness_main: r#"
+            fn main() {
+                let p = Pair::new(7, 19);
+                let a = [1i64, 2, 3, 4, 5];
+                let b = [5i64, 4, 3, 2, 1];
+                println!("{} {}", p.larger(), dot_with_bias(&a, &b, p.larger()));
+            }
+        "#,
+        expected_failure: None,
+    },
+    DifferentialCase {
+        name: "trait_and_impl_passthrough",
+        ruttl_kernel: r#"
+            pub trait Accumulate {
+                fn combine(&self, extra: i64) -> i64;
+            }
+
+            pub struct Counter {
+                pub base: i64,
+            }
+
+            impl Accumulate for Counter {
+                fn combine(&self, extra: i64) -> i64 {
+                    self.base + extra
+                }
+            }
+
+            pub fn double_val(x: i64) -> i64 {
+                return x * 2;
+            }
+        "#,
+        harness_main: r#"
+            fn main() {
+                let c = Counter { base: 10 };
+                println!("{}", c.combine(double_val(16)));
+            }
+        "#,
+        expected_failure: None,
+    },
+    DifferentialCase {
+        name: "generic_fn_and_where_clause",
+        ruttl_kernel: r#"
+            pub fn id<T>(x: T) -> T {
+                x
+            }
+
+            pub fn first_ref<'a, T>(a: &'a T, b: &'a T) -> &'a T
+            where
+                T: Copy,
+            {
+                a
+            }
+        "#,
+        harness_main: r#"
+            fn main() {
+                let v = id(42i64);
+                let s = id("ruttl");
+                let a = 10i64;
+                let b = 20i64;
+                println!("{} {} {}", v, s, first_ref(&a, &b));
+            }
+        "#,
+        expected_failure: None,
+    },
+    DifferentialCase {
+        name: "extern_c_fn_abi",
+        ruttl_kernel: r#"
+            pub extern "C" fn c_add(a: i64, b: i64) -> i64 {
+                return a + b;
+            }
+        "#,
+        harness_main: r#"
+            fn main() {
+                let f: extern "C" fn(i64, i64) -> i64 = c_add;
+                println!("{}", f(19, 23));
             }
         "#,
         expected_failure: None,

@@ -132,6 +132,126 @@ fn parser_rejects_adversarial_deep_nesting_without_stack_overflow() {
 }
 
 #[test]
+fn fuzz_malformed_rust_items_and_generics_never_panic() {
+    let malformed_cases = [
+        "pub struct S {",
+        "pub struct S { x: i64",
+        "pub struct S { x: i64 ) }",
+        "pub struct S(i64, i64",
+        "pub struct S<T",
+        "enum E { A, B",
+        "trait T { fn f(&self);",
+        "impl Foo { fn bar(&self) { let x = \"unterminated;",
+        "impl<T> Foo<T> where T: Copy { fn a() { /* unterminated",
+        "impl Foo { fn raw() { let s = r###\"unterminated\"##; } }",
+        "use std::collections::{HashMap, HashSet",
+        "use std::fmt",
+        "mod inner { pub struct X { a: i64",
+        "type Alias<T> = Vec<T",
+        "static X: i64 = { 1 + 2",
+        "const Y: i64 = 42",
+        "extern \"C\" { fn c_fn(x: i32) -> i32;",
+        "extern \"C\" fn broken<T>(x: T -> T { x }",
+        "pub fn generic<T: Copy,>(x: T) -> T where T: Copy",
+        "pub fn bad_generics<T",
+        "pub(crate fn bad_vis() {}",
+        "#[requires(x > 0)] pub struct S { x: i64 }",
+        "#[total] impl Foo { fn a(&self) {} }",
+        "impl Foo { #[ensures(result >= 0)] fn a(&self) -> i64 { 0 } }",
+    ];
+
+    for src in malformed_cases {
+        let err = parse_source(src).expect_err(&format!(
+            "expected parse error for malformed input: {src:?}"
+        ));
+        let formatted = err.format_with_source(src);
+        assert!(!formatted.is_empty());
+    }
+
+    // Deeply nested passthrough braces and generic angle brackets must not stack overflow.
+    const DEPTH: usize = 20_000;
+    let deep_struct = format!("pub struct S {{ {} }}", "{ ".repeat(DEPTH));
+    assert!(parse_source(&deep_struct).is_err());
+
+    let deep_generics = format!(
+        "pub fn f{}T{}(x: i64) -> i64 {{ x }}",
+        "<".repeat(DEPTH),
+        ">".repeat(DEPTH)
+    );
+    assert!(parse_source(&deep_generics).is_err());
+
+    let deep_refs = format!("pub fn f(x: {}i64) {{}}", "&".repeat(DEPTH));
+    assert!(parse_source(&deep_refs).is_err());
+
+    // Deterministic mutation fuzzing specifically over new Rust item keywords and delimiters.
+    let mut rng = DeterministicRng::new(0x1234_abcd_5678_ef01);
+    const FRAGS: &[&str] = &[
+        "pub ",
+        "pub(crate) ",
+        "struct ",
+        "enum ",
+        "trait ",
+        "impl ",
+        "use ",
+        "mod ",
+        "type ",
+        "static ",
+        "const ",
+        "extern \"C\" ",
+        "unsafe ",
+        "fn ",
+        "where ",
+        "Foo",
+        "Bar",
+        "T",
+        "'a",
+        "<",
+        ">",
+        "{",
+        "}",
+        "(",
+        ")",
+        "[",
+        "]",
+        ";",
+        ":",
+        "::",
+        ",",
+        "&",
+        "&mut ",
+        "->",
+        "#[requires(x > 0)]",
+        "#[total]",
+        "#[derive(Debug)]",
+        "#![allow(dead_code)]",
+        "\"str\"",
+        "r#\"raw\"#",
+        "'x'",
+        "/*",
+        "*/",
+        "// comment\n",
+        "\n",
+    ];
+    for _ in 0..400 {
+        let count = 1 + rng.next_usize(20);
+        let mut s = String::new();
+        for _ in 0..count {
+            s.push_str(FRAGS[rng.next_usize(FRAGS.len())]);
+        }
+        match parse_source(&s) {
+            Ok(ast) => {
+                let mut mir = Lowerer::lower_program(&ast);
+                let _ = optimize_program(&mut mir, OptConfig::for_level(3));
+                let _ = verify_program(&mir);
+            }
+            Err(diag) => {
+                assert!(!diag.format_with_source(&s).is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn property_simd_kernels_exact_across_edge_lengths() {
     let mut rng = DeterministicRng::new(0x1337_beef);
     for len in [

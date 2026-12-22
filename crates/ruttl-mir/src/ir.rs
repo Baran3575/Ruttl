@@ -1,16 +1,37 @@
 use std::fmt;
 
-use ruttl_frontend::ast::{BinOp, Contract, TypeRef, UnaryOp};
+use ruttl_frontend::ast::{BinOp, Contract, PassthroughKind, TypeRef, UnaryOp, Visibility};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirItemOrder {
+    Function(usize),
+    Passthrough(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirPassthroughItem {
+    pub kind: PassthroughKind,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct MirProgram {
     pub functions: Vec<MirFunction>,
+    pub passthrough_items: Vec<MirPassthroughItem>,
+    pub item_order: Vec<MirItemOrder>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MirFunction {
     pub is_pub: bool,
+    pub visibility: Visibility,
+    pub is_const: bool,
+    pub is_async: bool,
+    pub is_unsafe: bool,
+    pub abi: Option<Option<String>>,
     pub name: String,
+    pub generics: Vec<String>,
+    pub where_clause: Vec<String>,
     pub params: Vec<MirParam>,
     pub ret_ty: TypeRef,
     pub contracts: Vec<Contract>,
@@ -193,18 +214,89 @@ impl fmt::Display for LoopBound {
 impl MirProgram {
     pub fn dump(&self) -> String {
         let mut out = String::new();
-        for func in &self.functions {
-            out.push_str(&func.dump());
-            out.push('\n');
+        if self.item_order.is_empty() {
+            for func in &self.functions {
+                out.push_str(&func.dump());
+                out.push('\n');
+            }
+            for item in &self.passthrough_items {
+                out.push_str(&format!(
+                    "// [passthrough {:?}]\n{}\n\n",
+                    item.kind, item.source
+                ));
+            }
+        } else {
+            for entry in &self.item_order {
+                match *entry {
+                    MirItemOrder::Function(idx) => {
+                        if let Some(func) = self.functions.get(idx) {
+                            out.push_str(&func.dump());
+                            out.push('\n');
+                        }
+                    }
+                    MirItemOrder::Passthrough(idx) => {
+                        if let Some(item) = self.passthrough_items.get(idx) {
+                            out.push_str(&format!(
+                                "// [passthrough {:?}]\n{}\n\n",
+                                item.kind, item.source
+                            ));
+                        }
+                    }
+                }
+            }
         }
         out
     }
 }
 
 impl MirFunction {
+    pub fn rust_signature_prefix(&self) -> String {
+        let mut out = String::new();
+        let vis = if self.visibility == Visibility::Private && self.is_pub {
+            "pub ".to_string()
+        } else {
+            self.visibility.to_rust_prefix()
+        };
+        out.push_str(&vis);
+        if self.is_const {
+            out.push_str("const ");
+        }
+        if self.is_async {
+            out.push_str("async ");
+        }
+        if self.is_unsafe {
+            out.push_str("unsafe ");
+        }
+        if let Some(abi) = &self.abi {
+            out.push_str("extern ");
+            if let Some(abi_str) = abi {
+                out.push_str(&format!("{abi_str:?} "));
+            }
+        }
+        out
+    }
+
+    pub fn rust_generics_suffix(&self) -> String {
+        if self.generics.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", self.generics.join(", "))
+        }
+    }
+
+    pub fn rust_where_suffix(&self) -> String {
+        if self.where_clause.is_empty() {
+            String::new()
+        } else {
+            format!(" where {}", self.where_clause.join(", "))
+        }
+    }
+
     pub fn dump(&self) -> String {
         let mut out = String::new();
-        let vis = if self.is_pub { "pub " } else { "" };
+        let prefix = self.rust_signature_prefix();
+        let generics = self.rust_generics_suffix();
+        let where_clause = self.rust_where_suffix();
         let params: Vec<String> = self
             .params
             .iter()
@@ -214,7 +306,7 @@ impl MirFunction {
             })
             .collect();
         out.push_str(&format!(
-            "{vis}fn {}({}) -> {} {{\n",
+            "{prefix}fn {}{generics}({}) -> {}{where_clause} {{\n",
             self.name,
             params.join(", "),
             self.ret_ty.to_rust_string()

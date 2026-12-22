@@ -2,6 +2,7 @@ pub mod ast;
 pub mod diagnostics;
 pub mod lexer;
 pub mod parser;
+mod scanner;
 
 use crate::ast::{Expr, Program};
 use crate::diagnostics::Diagnostic;
@@ -10,9 +11,7 @@ use crate::parser::Parser;
 
 /// Parses a complete Ruttl / Rust-compatible source file into an AST.
 pub fn parse_source(source: &str) -> Result<Program, Diagnostic> {
-    let tokens = Lexer::new(source).tokenize()?;
-    let mut parser = Parser::new(tokens);
-    parser.parse_program()
+    scanner::parse_program_hybrid(source)
 }
 
 /// Parses a single Ruttl expression (useful for contract clauses and tests).
@@ -44,7 +43,9 @@ mod tests {
         "#;
         let program = parse_source(src).expect("should parse valid Ruttl function");
         assert_eq!(program.items.len(), 1);
-        let Item::Function(func) = &program.items[0];
+        let Item::Function(func) = &program.items[0] else {
+            panic!("expected Function item");
+        };
         assert!(func.is_pub);
         assert_eq!(func.name, "sum_products");
         assert_eq!(func.contracts.len(), 3);
@@ -313,5 +314,215 @@ mod tests {
         let rendered = ty.to_rust_string();
         assert!(rendered.starts_with("&[") || rendered.starts_with("&mut ["));
         assert!(rendered.ends_with(&"]".repeat(depth)));
+    }
+
+    #[test]
+    fn parses_passthrough_items_in_source_order() {
+        use crate::ast::PassthroughKind;
+
+        let src = r#"
+            use std::collections::{HashMap, BTreeSet};
+
+            #[derive(Debug, Clone)]
+            pub struct Point {
+                pub x: i64,
+                pub y: i64,
+            }
+
+            pub struct Pair(pub i64, pub i64);
+            pub struct Unit;
+
+            pub enum Mode {
+                Fast,
+                Safe,
+            }
+
+            pub trait Scale {
+                fn scale(&self, k: i64) -> i64;
+            }
+
+            impl Scale for Point {
+                fn scale(&self, k: i64) -> i64 {
+                    self.x * k + self.y * k
+                }
+            }
+
+            type Coord = i64;
+            const FACTOR: i64 = 3;
+            static VERSION: i64 = 1;
+
+            #[requires(a.len() == b.len())]
+            #[total]
+            pub fn dot(a: &[i64], b: &[i64]) -> i64 {
+                let mut acc: i64 = 0;
+                for i in 0..a.len() {
+                    acc += a[i] * b[i];
+                }
+                return acc;
+            }
+        "#;
+
+        let program = parse_source(src).expect("should parse mixed Rust items and Ruttl kernel");
+        assert_eq!(program.items.len(), 11);
+        assert!(matches!(
+            &program.items[0],
+            Item::Passthrough(pt) if pt.kind == PassthroughKind::Use && pt.source.contains("BTreeSet")
+        ));
+        assert!(matches!(
+            &program.items[1],
+            Item::Passthrough(pt) if pt.kind == PassthroughKind::Struct && pt.source.contains("#[derive(Debug, Clone)]")
+        ));
+        assert!(matches!(
+            &program.items[2],
+            Item::Passthrough(pt) if pt.kind == PassthroughKind::Struct && pt.source.contains("Pair")
+        ));
+        assert!(matches!(
+            &program.items[3],
+            Item::Passthrough(pt) if pt.kind == PassthroughKind::Struct && pt.source.contains("Unit;")
+        ));
+        assert!(matches!(
+            &program.items[4],
+            Item::Passthrough(pt) if pt.kind == PassthroughKind::Enum
+        ));
+        assert!(matches!(
+            &program.items[5],
+            Item::Passthrough(pt) if pt.kind == PassthroughKind::Trait
+        ));
+        assert!(matches!(
+            &program.items[6],
+            Item::Passthrough(pt) if pt.kind == PassthroughKind::Impl
+        ));
+        assert!(matches!(
+            &program.items[7],
+            Item::Passthrough(pt) if pt.kind == PassthroughKind::TypeAlias
+        ));
+        assert!(matches!(
+            &program.items[8],
+            Item::Passthrough(pt) if pt.kind == PassthroughKind::Const
+        ));
+        assert!(matches!(
+            &program.items[9],
+            Item::Passthrough(pt) if pt.kind == PassthroughKind::Static
+        ));
+        assert!(matches!(
+            &program.items[10],
+            Item::Function(f) if f.name == "dot" && f.contracts.len() == 2
+        ));
+    }
+
+    #[test]
+    fn parses_generic_where_ref_and_extern_c_functions() {
+        use crate::ast::{TypeRef, Visibility};
+
+        let src = r#"
+            pub fn id<T>(x: T) -> T {
+                x
+            }
+
+            pub(crate) fn pick<'a, T: Copy>(a: &'a T, b: &'a T) -> &'a T
+            where
+                T: Copy,
+            {
+                a
+            }
+
+            pub extern "C" fn c_add(a: i64, b: i64) -> i64 {
+                a + b
+            }
+
+            pub fn wrap_vec(xs: Vec<Option<i64>>) -> Vec<Option<i64>> {
+                xs
+            }
+        "#;
+
+        let program = parse_source(src).expect("should parse generic and extern functions");
+        assert_eq!(program.items.len(), 4);
+
+        let Item::Function(id_fn) = &program.items[0] else {
+            panic!("expected Function");
+        };
+        assert_eq!(id_fn.name, "id");
+        assert_eq!(id_fn.generics, vec!["T".to_string()]);
+        assert_eq!(id_fn.ret_ty, Some(TypeRef::Named("T".to_string())));
+
+        let Item::Function(pick_fn) = &program.items[1] else {
+            panic!("expected Function");
+        };
+        assert_eq!(
+            pick_fn.visibility,
+            Visibility::Restricted("crate".to_string())
+        );
+        assert_eq!(
+            pick_fn.generics,
+            vec!["'a".to_string(), "T: Copy".to_string()]
+        );
+        assert_eq!(pick_fn.where_clause, vec!["T: Copy".to_string()]);
+        assert_eq!(pick_fn.params[0].ty.to_rust_string(), "&'a T");
+
+        let Item::Function(c_add_fn) = &program.items[2] else {
+            panic!("expected Function");
+        };
+        assert_eq!(c_add_fn.abi, Some(Some("C".to_string())));
+
+        let Item::Function(wrap_fn) = &program.items[3] else {
+            panic!("expected Function");
+        };
+        assert_eq!(wrap_fn.params[0].ty.to_rust_string(), "Vec<Option<i64>>");
+    }
+
+    #[test]
+    fn rejects_contract_attributes_on_and_inside_passthrough_items() {
+        let on_struct = r#"
+            #[requires(x > 0)]
+            pub struct Positive {
+                pub x: i64,
+            }
+        "#;
+        let err = parse_source(on_struct).unwrap_err();
+        assert!(
+            err.message.contains("contract attributes") && err.message.contains("passthrough"),
+            "unexpected diagnostic: {}",
+            err.message
+        );
+
+        let inside_impl = r#"
+            impl Foo {
+                #[total]
+                pub fn bar(&self) -> i64 {
+                    1
+                }
+            }
+        "#;
+        let err = parse_source(inside_impl).unwrap_err();
+        assert!(
+            err.message.contains("contract attributes") && err.message.contains("passthrough"),
+            "unexpected diagnostic: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn reports_accurate_diagnostics_on_malformed_passthrough_items() {
+        let unclosed_struct = "pub struct Broken {\n    x: i64,\n";
+        let err = parse_source(unclosed_struct).unwrap_err();
+        assert!(err.message.contains("unclosed '{'"), "got: {}", err.message);
+        assert_eq!(err.span.line_col(unclosed_struct), (1, 19));
+
+        let mismatched = "impl Foo {\n    fn a() { )\n}\n";
+        let err = parse_source(mismatched).unwrap_err();
+        assert!(
+            err.message.contains("mismatched closing delimiter"),
+            "got: {}",
+            err.message
+        );
+        assert_eq!(err.span.line_col(mismatched), (2, 14));
+
+        let unterminated_use = "use std::collections::HashMap\n";
+        let err = parse_source(unterminated_use).unwrap_err();
+        assert!(
+            err.message.contains("unterminated use item"),
+            "got: {}",
+            err.message
+        );
     }
 }

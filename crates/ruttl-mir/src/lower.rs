@@ -2,7 +2,10 @@ use ruttl_frontend::ast::{
     AssignOp, AssignTarget, BinOp, Block, Expr, ExprKind, Function, Item, Program, Stmt, TypeRef,
 };
 
-use crate::ir::{LoopBound, MirFunction, MirLocal, MirParam, MirProgram, MirStmt, Operand, Rvalue};
+use crate::ir::{
+    LoopBound, MirFunction, MirItemOrder, MirLocal, MirParam, MirPassthroughItem, MirProgram,
+    MirStmt, Operand, Rvalue,
+};
 
 pub struct Lowerer {
     next_temp: usize,
@@ -21,15 +24,31 @@ impl Lowerer {
 
     pub fn lower_program(program: &Program) -> MirProgram {
         let mut functions = Vec::new();
+        let mut passthrough_items = Vec::new();
+        let mut item_order = Vec::with_capacity(program.items.len());
         for item in &program.items {
             match item {
                 Item::Function(func) => {
                     let mut lowerer = Self::new();
+                    let idx = functions.len();
                     functions.push(lowerer.lower_function(func));
+                    item_order.push(MirItemOrder::Function(idx));
+                }
+                Item::Passthrough(pt) => {
+                    let idx = passthrough_items.len();
+                    passthrough_items.push(MirPassthroughItem {
+                        kind: pt.kind,
+                        source: pt.source.clone(),
+                    });
+                    item_order.push(MirItemOrder::Passthrough(idx));
                 }
             }
         }
-        MirProgram { functions }
+        MirProgram {
+            functions,
+            passthrough_items,
+            item_order,
+        }
     }
 
     fn fresh_temp(&mut self) -> String {
@@ -65,7 +84,14 @@ impl Lowerer {
 
         MirFunction {
             is_pub: func.is_pub,
+            visibility: func.visibility.clone(),
+            is_const: func.is_const,
+            is_async: func.is_async,
+            is_unsafe: func.is_unsafe,
+            abi: func.abi.clone(),
             name: func.name.clone(),
+            generics: func.generics.clone(),
+            where_clause: func.where_clause.clone(),
             params,
             ret_ty: func.ret_ty.clone().unwrap_or(TypeRef::Unit),
             contracts: func.contracts.clone(),

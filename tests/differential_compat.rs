@@ -141,3 +141,22 @@ fn report_marks_non_xfail_divergence_as_failed_and_emits_valid_json() {
     assert!(json.contains("\"failure_stage\": \"ruttl_opt0_mismatch\""));
     assert!(json.contains("\"diagnostic\":"));
 }
+
+#[test]
+fn hybrid_passthrough_generics_and_extern_c_cases_match_raw_rustc() {
+    for name in [
+        "struct_and_use_with_contract_kernel",
+        "trait_and_impl_passthrough",
+        "generic_fn_and_where_clause",
+        "extern_c_fn_abi",
+    ] {
+        let res = run_differential_case(find_corpus_case(name));
+        assert_eq!(
+            res.status,
+            CaseStatus::Pass,
+            "hybrid compat case '{name}' failed at {:?}: {}",
+            res.failure_stage,
+            res.diagnostic.as_deref().unwrap_or("<no diagnostic>")
+        );
+    }
+}

@@ -70,12 +70,32 @@ impl Parser {
         Ok(expr)
     }
 
-    fn parse_item(&mut self) -> Result<Item, Diagnostic> {
+    pub(crate) fn parse_item(&mut self) -> Result<Item, Diagnostic> {
         let contracts = self.parse_attributes()?;
         let start = self.peek_span();
-        let is_pub = self.eat(&TokenKind::Pub);
+        let visibility = self.parse_visibility()?;
+        let is_pub = visibility.is_public();
+        let is_const = self.eat(&TokenKind::Const);
+        let is_async = self.eat(&TokenKind::Async);
+        let is_unsafe = self.eat(&TokenKind::Unsafe);
+        let abi = if self.eat(&TokenKind::Extern) {
+            if let TokenKind::StrLit(s) = &self.peek().kind {
+                let abi_str = s.clone();
+                self.advance();
+                Some(Some(abi_str))
+            } else {
+                Some(None)
+            }
+        } else {
+            None
+        };
         self.expect(&TokenKind::Fn, "expected 'fn' item")?;
         let name = self.expect_ident("expected function name")?;
+        let generics = if self.check(&TokenKind::Lt) {
+            self.parse_generic_params()?
+        } else {
+            Vec::new()
+        };
         self.expect(&TokenKind::LParen, "expected '(' after function name")?;
         let mut params = Vec::new();
         while !self.check(&TokenKind::RParen) && !self.is_eof() {
@@ -101,17 +121,220 @@ impl Parser {
         } else {
             None
         };
+        let where_clause = if self.eat(&TokenKind::Where) {
+            self.parse_where_clause()?
+        } else {
+            Vec::new()
+        };
         let body = self.parse_block()?;
         let span = start.merge(body.span);
-        Ok(Item::Function(Function {
+        Ok(Item::Function(Box::new(Function {
             is_pub,
+            visibility,
+            is_const,
+            is_async,
+            is_unsafe,
+            abi,
             name,
+            generics,
+            where_clause,
             contracts,
             params,
             ret_ty,
             body,
             span,
-        }))
+        })))
+    }
+
+    fn parse_visibility(&mut self) -> Result<Visibility, Diagnostic> {
+        if !self.eat(&TokenKind::Pub) {
+            return Ok(Visibility::Private);
+        }
+        if !self.eat(&TokenKind::LParen) {
+            return Ok(Visibility::Public);
+        }
+        let open_span = self.prev_span();
+        let mut parts = Vec::new();
+        let mut depth = 1usize;
+        while !self.is_eof() && depth > 0 {
+            let tok = self.advance();
+            match &tok.kind {
+                TokenKind::LParen => {
+                    depth += 1;
+                    parts.push(token_to_rust_fragment(&tok.kind));
+                }
+                TokenKind::RParen => {
+                    depth -= 1;
+                    if depth > 0 {
+                        parts.push(token_to_rust_fragment(&tok.kind));
+                    }
+                }
+                _ => parts.push(token_to_rust_fragment(&tok.kind)),
+            }
+        }
+        if depth != 0 {
+            return Err(Diagnostic::error(
+                "unclosed '(' in visibility modifier",
+                open_span,
+            ));
+        }
+        Ok(Visibility::Restricted(join_rust_fragments(&parts)))
+    }
+
+    fn parse_generic_params(&mut self) -> Result<Vec<String>, Diagnostic> {
+        let open_span = self
+            .expect(&TokenKind::Lt, "expected '<' to start generic parameters")?
+            .span;
+        let mut params = Vec::new();
+        let mut current = Vec::new();
+        let mut angle_depth = 1usize;
+        let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut brace_depth = 0usize;
+
+        while !self.is_eof() && angle_depth > 0 {
+            if angle_depth + paren_depth + bracket_depth + brace_depth > MAX_PARSE_DEPTH {
+                return Err(Diagnostic::error(
+                    format!("maximum parser recursion depth ({MAX_PARSE_DEPTH}) exceeded"),
+                    self.peek_span(),
+                ));
+            }
+            let tok = self.advance();
+            match &tok.kind {
+                TokenKind::Lt => {
+                    angle_depth += 1;
+                    current.push("<".to_string());
+                }
+                TokenKind::Gt => {
+                    angle_depth -= 1;
+                    if angle_depth > 0 {
+                        current.push(">".to_string());
+                    }
+                }
+                TokenKind::LParen => {
+                    paren_depth += 1;
+                    current.push("(".to_string());
+                }
+                TokenKind::RParen => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    current.push(")".to_string());
+                }
+                TokenKind::LBracket => {
+                    bracket_depth += 1;
+                    current.push("[".to_string());
+                }
+                TokenKind::RBracket => {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    current.push("]".to_string());
+                }
+                TokenKind::LBrace => {
+                    brace_depth += 1;
+                    current.push("{".to_string());
+                }
+                TokenKind::RBrace => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    current.push("}".to_string());
+                }
+                TokenKind::Comma
+                    if angle_depth == 1
+                        && paren_depth == 0
+                        && bracket_depth == 0
+                        && brace_depth == 0 =>
+                {
+                    let rendered = join_rust_fragments(&current);
+                    if !rendered.is_empty() {
+                        params.push(rendered);
+                    }
+                    current.clear();
+                }
+                _ => current.push(token_to_rust_fragment(&tok.kind)),
+            }
+        }
+
+        if angle_depth != 0 {
+            return Err(Diagnostic::error(
+                "unterminated generic parameter list",
+                open_span,
+            ));
+        }
+
+        let rendered = join_rust_fragments(&current);
+        if !rendered.is_empty() {
+            params.push(rendered);
+        }
+        Ok(params)
+    }
+
+    fn parse_where_clause(&mut self) -> Result<Vec<String>, Diagnostic> {
+        let where_span = self.prev_span();
+        let mut predicates = Vec::new();
+        let mut current = Vec::new();
+        let mut angle_depth = 0usize;
+        let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
+
+        while !self.is_eof() {
+            if self.check(&TokenKind::LBrace)
+                && angle_depth == 0
+                && paren_depth == 0
+                && bracket_depth == 0
+            {
+                break;
+            }
+            if angle_depth + paren_depth + bracket_depth > MAX_PARSE_DEPTH {
+                return Err(Diagnostic::error(
+                    format!("maximum parser recursion depth ({MAX_PARSE_DEPTH}) exceeded"),
+                    self.peek_span(),
+                ));
+            }
+            let tok = self.advance();
+            match &tok.kind {
+                TokenKind::Lt => {
+                    angle_depth += 1;
+                    current.push("<".to_string());
+                }
+                TokenKind::Gt => {
+                    angle_depth = angle_depth.saturating_sub(1);
+                    current.push(">".to_string());
+                }
+                TokenKind::LParen => {
+                    paren_depth += 1;
+                    current.push("(".to_string());
+                }
+                TokenKind::RParen => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    current.push(")".to_string());
+                }
+                TokenKind::LBracket => {
+                    bracket_depth += 1;
+                    current.push("[".to_string());
+                }
+                TokenKind::RBracket => {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    current.push("]".to_string());
+                }
+                TokenKind::Comma if angle_depth == 0 && paren_depth == 0 && bracket_depth == 0 => {
+                    let rendered = join_rust_fragments(&current);
+                    if !rendered.is_empty() {
+                        predicates.push(rendered);
+                    }
+                    current.clear();
+                }
+                _ => current.push(token_to_rust_fragment(&tok.kind)),
+            }
+        }
+
+        if self.is_eof() {
+            return Err(Diagnostic::error(
+                "expected '{' after where clause",
+                where_span,
+            ));
+        }
+        let rendered = join_rust_fragments(&current);
+        if !rendered.is_empty() {
+            predicates.push(rendered);
+        }
+        Ok(predicates)
     }
 
     fn parse_attributes(&mut self) -> Result<Vec<Contract>, Diagnostic> {
@@ -167,23 +390,72 @@ impl Parser {
     fn parse_type(&mut self) -> Result<TypeRef, Diagnostic> {
         self.with_depth(|this| {
             if this.eat(&TokenKind::Amp) {
+                let lifetime = if let TokenKind::Lifetime(lt) = &this.peek().kind {
+                    let s = lt.clone();
+                    this.advance();
+                    Some(s)
+                } else {
+                    None
+                };
                 let mutable = this.eat(&TokenKind::Mut);
                 if this.eat(&TokenKind::LBracket) {
                     let elem = this.parse_type()?;
                     this.expect(&TokenKind::RBracket, "expected ']' in slice type")?;
-                    return Ok(TypeRef::Slice {
+                    if lifetime.is_none() {
+                        return Ok(TypeRef::Slice {
+                            mutable,
+                            elem: Box::new(elem),
+                        });
+                    }
+                    return Ok(TypeRef::Ref {
+                        lifetime,
                         mutable,
-                        elem: Box::new(elem),
+                        inner: Box::new(TypeRef::BareSlice(Box::new(elem))),
                     });
                 }
                 let inner = this.parse_type()?;
-                return Ok(inner);
+                return Ok(TypeRef::Ref {
+                    lifetime,
+                    mutable,
+                    inner: Box::new(inner),
+                });
             }
             if this.eat(&TokenKind::LParen) {
-                this.expect(&TokenKind::RParen, "expected ')' for unit type")?;
-                return Ok(TypeRef::Unit);
+                if this.eat(&TokenKind::RParen) {
+                    return Ok(TypeRef::Unit);
+                }
+                let mut elems = Vec::new();
+                while !this.check(&TokenKind::RParen) && !this.is_eof() {
+                    elems.push(this.parse_type()?);
+                    if !this.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                this.expect(&TokenKind::RParen, "expected ')' in tuple type")?;
+                return Ok(TypeRef::Tuple(elems));
             }
-            let name = this.expect_ident("expected type name")?;
+            if let TokenKind::Lifetime(lt) = &this.peek().kind {
+                let s = lt.clone();
+                this.advance();
+                return Ok(TypeRef::Named(s));
+            }
+            let mut name = this.expect_ident("expected type name")?;
+            while this.eat(&TokenKind::ColonColon) {
+                let seg = this.expect_ident("expected type path segment after '::'")?;
+                name.push_str("::");
+                name.push_str(&seg);
+            }
+            if this.eat(&TokenKind::Lt) {
+                let mut args = Vec::new();
+                while !this.check(&TokenKind::Gt) && !this.is_eof() {
+                    args.push(this.parse_type()?);
+                    if !this.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                this.expect(&TokenKind::Gt, "expected '>' after generic type arguments")?;
+                return Ok(TypeRef::Generic { name, args });
+            }
             Ok(TypeRef::Named(name))
         })
     }
@@ -541,6 +813,14 @@ impl Parser {
                 }
                 TokenKind::Ident(name) => {
                     this.advance();
+                    let mut path = name;
+                    let mut last_span = tok.span;
+                    while this.eat(&TokenKind::ColonColon) {
+                        let seg = this.expect_ident("expected path segment after '::'")?;
+                        last_span = this.prev_span();
+                        path.push_str("::");
+                        path.push_str(&seg);
+                    }
                     if this.eat(&TokenKind::LParen) {
                         let mut args = Vec::new();
                         while !this.check(&TokenKind::RParen) && !this.is_eof() {
@@ -553,13 +833,13 @@ impl Parser {
                             .expect(&TokenKind::RParen, "expected ')' after call arguments")?
                             .span;
                         Ok(Expr {
-                            kind: ExprKind::Call { callee: name, args },
+                            kind: ExprKind::Call { callee: path, args },
                             span: tok.span.merge(end),
                         })
                     } else {
                         Ok(Expr {
-                            kind: ExprKind::Ident(name),
-                            span: tok.span,
+                            kind: ExprKind::Ident(path),
+                            span: tok.span.merge(last_span),
                         })
                     }
                 }
@@ -709,4 +989,96 @@ impl Parser {
             )),
         }
     }
+}
+
+fn token_to_rust_fragment(kind: &TokenKind) -> String {
+    match kind {
+        TokenKind::Fn => "fn".to_string(),
+        TokenKind::Let => "let".to_string(),
+        TokenKind::Mut => "mut".to_string(),
+        TokenKind::If => "if".to_string(),
+        TokenKind::Else => "else".to_string(),
+        TokenKind::While => "while".to_string(),
+        TokenKind::For => "for".to_string(),
+        TokenKind::In => "in".to_string(),
+        TokenKind::Return => "return".to_string(),
+        TokenKind::Pub => "pub".to_string(),
+        TokenKind::True => "true".to_string(),
+        TokenKind::False => "false".to_string(),
+        TokenKind::As => "as".to_string(),
+        TokenKind::Const => "const".to_string(),
+        TokenKind::Struct => "struct".to_string(),
+        TokenKind::Enum => "enum".to_string(),
+        TokenKind::Trait => "trait".to_string(),
+        TokenKind::Impl => "impl".to_string(),
+        TokenKind::Use => "use".to_string(),
+        TokenKind::Mod => "mod".to_string(),
+        TokenKind::Type => "type".to_string(),
+        TokenKind::Static => "static".to_string(),
+        TokenKind::Extern => "extern".to_string(),
+        TokenKind::Unsafe => "unsafe".to_string(),
+        TokenKind::Where => "where".to_string(),
+        TokenKind::Async => "async".to_string(),
+        TokenKind::Ident(s) | TokenKind::Lifetime(s) => s.clone(),
+        TokenKind::IntLit(v) => v.to_string(),
+        TokenKind::FloatLit(v) => v.to_string(),
+        TokenKind::StrLit(s) => format!("{s:?}"),
+        TokenKind::LParen => "(".to_string(),
+        TokenKind::RParen => ")".to_string(),
+        TokenKind::LBrace => "{".to_string(),
+        TokenKind::RBrace => "}".to_string(),
+        TokenKind::LBracket => "[".to_string(),
+        TokenKind::RBracket => "]".to_string(),
+        TokenKind::Hash => "#".to_string(),
+        TokenKind::Comma => ",".to_string(),
+        TokenKind::Semi => ";".to_string(),
+        TokenKind::Colon => ":".to_string(),
+        TokenKind::ColonColon => "::".to_string(),
+        TokenKind::Dot => ".".to_string(),
+        TokenKind::DotDot => "..".to_string(),
+        TokenKind::DotDotEq => "..=".to_string(),
+        TokenKind::Arrow => "->".to_string(),
+        TokenKind::Amp => "&".to_string(),
+        TokenKind::AmpAmp => "&&".to_string(),
+        TokenKind::Pipe => "|".to_string(),
+        TokenKind::PipePipe => "||".to_string(),
+        TokenKind::Bang => "!".to_string(),
+        TokenKind::Eq => "=".to_string(),
+        TokenKind::EqEq => "==".to_string(),
+        TokenKind::BangEq => "!=".to_string(),
+        TokenKind::Lt => "<".to_string(),
+        TokenKind::LtEq => "<=".to_string(),
+        TokenKind::Gt => ">".to_string(),
+        TokenKind::GtEq => ">=".to_string(),
+        TokenKind::Plus => "+".to_string(),
+        TokenKind::PlusEq => "+=".to_string(),
+        TokenKind::Minus => "-".to_string(),
+        TokenKind::MinusEq => "-=".to_string(),
+        TokenKind::Star => "*".to_string(),
+        TokenKind::StarEq => "*=".to_string(),
+        TokenKind::Slash => "/".to_string(),
+        TokenKind::SlashEq => "/=".to_string(),
+        TokenKind::Percent => "%".to_string(),
+        TokenKind::Caret => "^".to_string(),
+        TokenKind::Eof => String::new(),
+    }
+}
+
+fn join_rust_fragments(parts: &[String]) -> String {
+    let mut out = String::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            let prev = parts[idx - 1].as_str();
+            let cur = part.as_str();
+            let no_space = matches!(
+                cur,
+                "," | ";" | ":" | "::" | "." | "(" | ")" | "[" | "]" | "<" | ">"
+            ) || matches!(prev, "::" | "." | "(" | "[" | "<" | "&" | "!");
+            if !no_space {
+                out.push(' ');
+            }
+        }
+        out.push_str(part);
+    }
+    out
 }
