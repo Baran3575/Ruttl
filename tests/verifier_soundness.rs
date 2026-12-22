@@ -133,6 +133,7 @@ fn boundary_assert_emitted_and_panics_safely_on_contract_violation() {
             output_path: None,
             use_unchecked: true,
             target_cpu: None,
+            ..CompileOptions::default()
         },
     )
     .expect("unchecked compilation should succeed");
@@ -146,6 +147,7 @@ fn boundary_assert_emitted_and_panics_safely_on_contract_violation() {
             output_path: None,
             use_unchecked: false,
             target_cpu: None,
+            ..CompileOptions::default()
         },
     )
     .expect("checked compilation should succeed");
@@ -344,6 +346,7 @@ fn contract_assertion_lowering_handles_all_expression_kinds() {
             output_path: None,
             use_unchecked: true,
             target_cpu: None,
+            ..CompileOptions::default()
         },
     )
     .expect("complex contract should compile");

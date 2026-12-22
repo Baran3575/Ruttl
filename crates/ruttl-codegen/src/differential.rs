@@ -702,6 +702,7 @@ pub fn run_differential_case(case: &DifferentialCase) -> DifferentialCaseResult 
             output_path: None,
             use_unchecked: false,
             target_cpu: None,
+            ..CompileOptions::default()
         },
     ) {
         Ok(art) => art,
@@ -754,6 +755,7 @@ pub fn run_differential_case(case: &DifferentialCase) -> DifferentialCaseResult 
             output_path: None,
             use_unchecked: true,
             target_cpu: None,
+            ..CompileOptions::default()
         },
     ) {
         Ok(art) => art,
