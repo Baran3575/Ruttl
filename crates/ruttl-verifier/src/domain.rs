@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use ruttl_frontend::ast::{BinOp, Expr, ExprKind, TypeRef, UnaryOp};
+use ruttl_frontend::ast::{BinOp, Expr, ExprKind, IntSuffix, TypeRef, UnaryOp};
 
 /// Fixed-width integer type tracked by the static verifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +38,23 @@ impl IntType {
             "u128" => Some(Self::U128),
             "usize" => Some(Self::Usize),
             _ => None,
+        }
+    }
+
+    pub const fn from_suffix(suffix: IntSuffix) -> Self {
+        match suffix {
+            IntSuffix::I8 => Self::I8,
+            IntSuffix::I16 => Self::I16,
+            IntSuffix::I32 => Self::I32,
+            IntSuffix::I64 => Self::I64,
+            IntSuffix::I128 => Self::I128,
+            IntSuffix::Isize => Self::Isize,
+            IntSuffix::U8 => Self::U8,
+            IntSuffix::U16 => Self::U16,
+            IntSuffix::U32 => Self::U32,
+            IntSuffix::U64 => Self::U64,
+            IntSuffix::U128 => Self::U128,
+            IntSuffix::Usize => Self::Usize,
         }
     }
 
@@ -879,7 +896,7 @@ impl ConstraintEnv {
 
     pub fn infer_expr_int_type(&self, expr: &Expr) -> Option<IntType> {
         match &expr.kind {
-            ExprKind::IntLit(_) => Some(IntType::I64),
+            ExprKind::IntLit(_, suffix) => Some(suffix.map_or(IntType::I64, IntType::from_suffix)),
             ExprKind::Ident(v) => {
                 if self.slice_len_vars.contains_key(v) {
                     Some(IntType::Usize)
@@ -908,7 +925,9 @@ impl ConstraintEnv {
 
     pub fn eval_expr_interval(&self, expr: &Expr) -> Interval {
         match &expr.kind {
-            ExprKind::IntLit(k) => Interval::exact(*k as i128),
+            ExprKind::IntLit(k, _) => {
+                i128::try_from(*k).map_or(Interval::at_least(i128::MAX), Interval::exact)
+            }
             ExprKind::Ident(v) => {
                 if let Some(slice) = self.slice_len_vars.get(v) {
                     Interval {
@@ -1090,9 +1109,8 @@ impl ConstraintEnv {
         non_neg && self.is_var_lt_slice_len(var, slice)
     }
 
-    pub fn is_const_in_bounds(&self, idx: i64, slice: &str) -> bool {
-        let idx = idx as i128;
-        idx >= 0 && idx < self.min_len(slice)
+    pub fn is_const_in_bounds(&self, idx: u128, slice: &str) -> bool {
+        i128::try_from(idx).is_ok_and(|idx| idx < self.min_len(slice))
     }
 }
 
@@ -1149,11 +1167,18 @@ pub fn slice_len_target(expr: &Expr) -> Option<String> {
 
 pub fn int_lit_value(expr: &Expr) -> Option<i128> {
     match &expr.kind {
-        ExprKind::IntLit(k) => Some(*k as i128),
+        ExprKind::IntLit(k, _) => i128::try_from(*k).ok(),
         ExprKind::Unary {
             op: UnaryOp::Neg,
             expr,
-        } => int_lit_value(expr).and_then(i128::checked_neg),
+        } => {
+            if let ExprKind::IntLit(k, _) = &expr.kind {
+                if *k == i128::MIN.unsigned_abs() {
+                    return Some(i128::MIN);
+                }
+            }
+            int_lit_value(expr).and_then(i128::checked_neg)
+        }
         _ => None,
     }
 }

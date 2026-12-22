@@ -1014,7 +1014,7 @@ fn unchecked_index_read_in_if_and_while_conditions_is_rejected() {
             ret_ty: TypeRef::Named("i64".to_string()),
             contracts: Vec::new(),
             locals: Vec::new(),
-            body: vec![stmt, MirStmt::Return(Some(Operand::ConstInt(0)))],
+            body: vec![stmt, MirStmt::Return(Some(Operand::ConstInt(0, None)))],
         }],
     };
 
@@ -1273,6 +1273,7 @@ fn stencil_3pt_eliminates_all_bounds_checks_verifies_and_runs_unchecked() {
             output_path: None,
             use_unchecked: true,
             target_cpu: None,
+            ..CompileOptions::default()
         },
     )
     .expect("stencil_3pt should compile and verify cleanly");

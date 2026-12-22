@@ -367,8 +367,8 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
             } => {
                 let mut inner_env = env.clone();
                 inner_env.invalidate_var(var);
-                if let Operand::ConstInt(lo) = start {
-                    if *lo >= 0 {
+                if let Operand::ConstInt(lo, _) = start {
+                    if let Ok(lo) = i128::try_from(*lo) {
                         let resolved_end = match end {
                             LoopBound::SliceLen(slice_name) => Some((slice_name.clone(), 0i64)),
                             LoopBound::Operand(Operand::Var(end_var)) => env
@@ -381,7 +381,7 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
                             inner_env.set_interval(
                                 var.clone(),
                                 Interval {
-                                    lo: Some(*lo as i128),
+                                    lo: Some(lo),
                                     hi: IntType::Usize.bounds().hi,
                                 },
                             );
@@ -397,11 +397,11 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
                                     hi_offset,
                                 );
                             }
-                        } else if *lo == 0 && !*inclusive {
+                        } else if lo == 0 && !*inclusive {
                             inner_env.set_var_type(var.clone(), IntType::Usize);
                             inner_env.set_interval(var.clone(), IntType::Usize.bounds());
                         } else {
-                            inner_env.set_interval(var.clone(), Interval::at_least(*lo as i128));
+                            inner_env.set_interval(var.clone(), Interval::at_least(lo));
                         }
                     }
                 }
@@ -713,7 +713,7 @@ fn is_float_type(ty: &TypeRef) -> bool {
 
 fn is_float_operand(op: &Operand, ctx: &VerifyCtx<'_>) -> bool {
     match op {
-        Operand::ConstFloat(_) => true,
+        Operand::ConstFloat(_, _) => true,
         Operand::Var(name) => ctx.float_vars.contains(name),
         _ => false,
     }
@@ -736,6 +736,7 @@ fn is_float_rvalue(rv: &Rvalue, ctx: &VerifyCtx<'_>) -> bool {
 fn infer_operand_int_type(op: &Operand, env: &ConstraintEnv) -> Option<IntType> {
     match op {
         Operand::Var(v) => env.get_var_type(v),
+        Operand::ConstInt(_, Some(suffix)) => Some(IntType::from_suffix(*suffix)),
         _ => None,
     }
 }
@@ -747,7 +748,7 @@ fn infer_rvalue_int_type(rv: &Rvalue, env: &ConstraintEnv, ctx: &VerifyCtx<'_>) 
             op: UnaryOp::Neg,
             operand,
         } => infer_operand_int_type(operand, env)
-            .or_else(|| matches!(operand, Operand::ConstInt(_)).then_some(IntType::I64)),
+            .or_else(|| matches!(operand, Operand::ConstInt(_, None)).then_some(IntType::I64)),
         Rvalue::Binary {
             op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::BitXor,
             lhs,
@@ -755,8 +756,9 @@ fn infer_rvalue_int_type(rv: &Rvalue, env: &ConstraintEnv, ctx: &VerifyCtx<'_>) 
         } => infer_operand_int_type(lhs, env)
             .or_else(|| infer_operand_int_type(rhs, env))
             .or_else(|| {
-                (matches!(lhs, Operand::ConstInt(_)) && matches!(rhs, Operand::ConstInt(_)))
-                    .then_some(IntType::I64)
+                (matches!(lhs, Operand::ConstInt(_, None))
+                    && matches!(rhs, Operand::ConstInt(_, None)))
+                .then_some(IntType::I64)
             }),
         Rvalue::IndexRead { slice, .. } => env.get_slice_elem_type(slice),
         Rvalue::SliceLen(_) => Some(IntType::Usize),
@@ -771,7 +773,7 @@ fn infer_rvalue_int_type(rv: &Rvalue, env: &ConstraintEnv, ctx: &VerifyCtx<'_>) 
 
 fn is_operand_non_zero(op: &Operand, env: &ConstraintEnv) -> bool {
     match op {
-        Operand::ConstInt(k) => *k != 0,
+        Operand::ConstInt(k, _) => *k != 0,
         Operand::Var(v) => env.is_var_non_zero(v),
         _ => false,
     }
@@ -792,12 +794,12 @@ fn stmts_always_return(stmts: &[MirStmt]) -> bool {
 fn operand_to_expr(op: &Operand, env: &ConstraintEnv) -> Expr {
     let span = Span::default();
     match op {
-        Operand::ConstInt(v) => Expr {
-            kind: ExprKind::IntLit(*v),
+        Operand::ConstInt(v, suffix) => Expr {
+            kind: ExprKind::IntLit(*v, *suffix),
             span,
         },
-        Operand::ConstFloat(v) => Expr {
-            kind: ExprKind::FloatLit(*v),
+        Operand::ConstFloat(v, suffix) => Expr {
+            kind: ExprKind::FloatLit(*v, *suffix),
             span,
         },
         Operand::ConstBool(b) => Expr {
@@ -877,8 +879,8 @@ fn substitute_expr(expr: &Expr, subst: &HashMap<&str, &Operand>) -> Expr {
     let span = expr.span;
     let kind = match &expr.kind {
         ExprKind::Ident(name) => match subst.get(name.as_str()) {
-            Some(Operand::ConstInt(v)) => ExprKind::IntLit(*v),
-            Some(Operand::ConstFloat(v)) => ExprKind::FloatLit(*v),
+            Some(Operand::ConstInt(v, suffix)) => ExprKind::IntLit(*v, *suffix),
+            Some(Operand::ConstFloat(v, suffix)) => ExprKind::FloatLit(*v, *suffix),
             Some(Operand::ConstBool(b)) => ExprKind::BoolLit(*b),
             Some(Operand::Var(arg_name)) => ExprKind::Ident(arg_name.clone()),
             None => ExprKind::Ident(name.clone()),
@@ -923,8 +925,14 @@ fn substitute_expr(expr: &Expr, subst: &HashMap<&str, &Operand>) -> Expr {
 
 fn format_expr(expr: &Expr) -> String {
     match &expr.kind {
-        ExprKind::IntLit(v) => v.to_string(),
-        ExprKind::FloatLit(v) => v.to_string(),
+        ExprKind::IntLit(v, suffix) => match suffix {
+            Some(s) => format!("{v}{s}"),
+            None => v.to_string(),
+        },
+        ExprKind::FloatLit(v, suffix) => match suffix {
+            Some(s) => format!("{v}{s}"),
+            None => v.to_string(),
+        },
         ExprKind::BoolLit(b) => b.to_string(),
         ExprKind::StrLit(s) => format!("{s:?}"),
         ExprKind::Ident(name) => name.clone(),
@@ -969,7 +977,7 @@ fn format_expr(expr: &Expr) -> String {
 fn is_operand_in_bounds(index: &Operand, slice: &str, env: &ConstraintEnv) -> bool {
     match index {
         Operand::Var(v) => env.is_var_in_bounds(v, slice),
-        Operand::ConstInt(k) => env.is_const_in_bounds(*k, slice),
+        Operand::ConstInt(k, _) => env.is_const_in_bounds(*k, slice),
         _ => false,
     }
 }
@@ -983,24 +991,26 @@ fn derive_slice_len_offset(rvalue: &Rvalue, env: &ConstraintEnv) -> Option<(Stri
         Rvalue::Binary {
             op: BinOp::Add,
             lhs: Operand::Var(src),
-            rhs: Operand::ConstInt(c),
+            rhs: Operand::ConstInt(c, _),
         }
         | Rvalue::Binary {
             op: BinOp::Add,
-            lhs: Operand::ConstInt(c),
+            lhs: Operand::ConstInt(c, _),
             rhs: Operand::Var(src),
         } => {
             let (slice, off) = env.get_slice_len_offset(src)?;
-            let new_off = off.checked_add(*c)?;
+            let c = i64::try_from(*c).ok()?;
+            let new_off = off.checked_add(c)?;
             Some((slice.to_string(), new_off))
         }
         Rvalue::Binary {
             op: BinOp::Sub,
             lhs: Operand::Var(src),
-            rhs: Operand::ConstInt(c),
+            rhs: Operand::ConstInt(c, _),
         } => {
             let (slice, off) = env.get_slice_len_offset(src)?;
-            let new_off = off.checked_sub(*c)?;
+            let c = i64::try_from(*c).ok()?;
+            let new_off = off.checked_sub(c)?;
             Some((slice.to_string(), new_off))
         }
         _ => None,
@@ -1019,28 +1029,31 @@ fn derive_affine_bounds(
         Rvalue::Binary {
             op: BinOp::Add,
             lhs: Operand::Var(src),
-            rhs: Operand::ConstInt(c),
+            rhs: Operand::ConstInt(c, _),
         }
         | Rvalue::Binary {
             op: BinOp::Add,
-            lhs: Operand::ConstInt(c),
+            lhs: Operand::ConstInt(c, _),
             rhs: Operand::Var(src),
         } => {
+            let Ok(c) = i64::try_from(*c) else {
+                return (None, Vec::new());
+            };
             let src_offsets = env.get_var_lt_slice_len_offsets(src);
             if src_offsets.is_empty() {
                 return (None, Vec::new());
             }
             let src_lo = env.get_interval(src).lo.and_then(|l| i64::try_from(l).ok());
-            let new_lo = src_lo.and_then(|lo| lo.checked_add(*c));
+            let new_lo = src_lo.and_then(|lo| lo.checked_add(c));
             let mut out = Vec::new();
             let mut has_non_neg_hi = false;
             for (slice, hi_offset) in src_offsets {
-                let Some(new_hi) = hi_offset.checked_sub(*c) else {
+                let Some(new_hi) = hi_offset.checked_sub(c) else {
                     continue;
                 };
-                let safe = if *c == 0 {
+                let safe = if c == 0 {
                     true
-                } else if *c > 0 {
+                } else if c > 0 {
                     src_lo.is_some_and(|lo| lo >= 0) && new_hi >= 0
                 } else {
                     new_lo.is_some_and(|l| l >= 0)
@@ -1062,23 +1075,26 @@ fn derive_affine_bounds(
         Rvalue::Binary {
             op: BinOp::Sub,
             lhs: Operand::Var(src),
-            rhs: Operand::ConstInt(c),
+            rhs: Operand::ConstInt(c, _),
         } => {
+            let Ok(c) = i64::try_from(*c) else {
+                return (None, Vec::new());
+            };
             let src_offsets = env.get_var_lt_slice_len_offsets(src);
             if src_offsets.is_empty() {
                 return (None, Vec::new());
             }
             let src_lo = env.get_interval(src).lo.and_then(|l| i64::try_from(l).ok());
-            let new_lo = src_lo.and_then(|lo| lo.checked_sub(*c));
+            let new_lo = src_lo.and_then(|lo| lo.checked_sub(c));
             let mut out = Vec::new();
             let mut has_non_neg_hi = false;
             for (slice, hi_offset) in src_offsets {
-                let Some(new_hi) = hi_offset.checked_add(*c) else {
+                let Some(new_hi) = hi_offset.checked_add(c) else {
                     continue;
                 };
-                let safe = if *c == 0 {
+                let safe = if c == 0 {
                     true
-                } else if *c > 0 {
+                } else if c > 0 {
                     new_lo.is_some_and(|l| l >= 0)
                 } else {
                     src_lo.is_some_and(|lo| lo >= 0) && new_hi >= 0
@@ -1103,7 +1119,9 @@ fn derive_affine_bounds(
 
 fn eval_operand_interval(op: &Operand, env: &ConstraintEnv) -> Interval {
     match op {
-        Operand::ConstInt(k) => Interval::exact(*k as i128),
+        Operand::ConstInt(k, _) => {
+            i128::try_from(*k).map_or(Interval::at_least(i128::MAX), Interval::exact)
+        }
         Operand::Var(v) => env.get_interval(v),
         _ => Interval::TOP,
     }
