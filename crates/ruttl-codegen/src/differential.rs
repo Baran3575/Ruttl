@@ -1063,7 +1063,6 @@ static SHARED_COMPAT_CORPUS: [DifferentialCase; 15] = [
         "#,
         expected_failure: None,
     },
-    // --- Known frontend/emitter xfail probes ---
     DifferentialCase {
         name: "radix_integer_literals",
         ruttl_kernel: r#"
@@ -1080,10 +1079,9 @@ static SHARED_COMPAT_CORPUS: [DifferentialCase; 15] = [
                 println!("{}", radix_sum());
             }
         "#,
-        expected_failure: Some(
-            "ruttl-frontend lexer does not parse 0x/0b/0o radix literals and compiles them to 0",
-        ),
+        expected_failure: None,
     },
+    // --- Known frontend/emitter xfail probes ---
     DifferentialCase {
         name: "immutable_ref_param",
         ruttl_kernel: r#"

@@ -122,51 +122,79 @@ fn simplify_stmts(stmts: &mut [MirStmt], stats: &mut OptStats) {
 fn simplify_rvalue(rv: &mut Rvalue, stats: &mut OptStats) {
     let replacement = match rv {
         Rvalue::Binary { op, lhs, rhs } => match (op, lhs, rhs) {
-            // Constant folding on integers (checked to preserve overflow / MIN / -1 semantics)
-            (BinOp::Add, Operand::ConstInt(a), Operand::ConstInt(b)) => {
-                a.checked_add(*b).map(|v| {
-                    stats.constants_folded += 1;
-                    Rvalue::Use(Operand::ConstInt(v))
-                })
+            // Constant folding on unsuffixed integers (checked in i64 to avoid dropping suffixes or overflowing i64)
+            (BinOp::Add, Operand::ConstInt(a, None), Operand::ConstInt(b, None)) => {
+                i64::try_from(*a)
+                    .ok()
+                    .zip(i64::try_from(*b).ok())
+                    .and_then(|(a, b)| a.checked_add(b))
+                    .and_then(|v| u128::try_from(v).ok())
+                    .map(|v| {
+                        stats.constants_folded += 1;
+                        Rvalue::Use(Operand::ConstInt(v, None))
+                    })
             }
-            (BinOp::Sub, Operand::ConstInt(a), Operand::ConstInt(b)) => {
-                a.checked_sub(*b).map(|v| {
-                    stats.constants_folded += 1;
-                    Rvalue::Use(Operand::ConstInt(v))
-                })
+            (BinOp::Sub, Operand::ConstInt(a, None), Operand::ConstInt(b, None)) => {
+                i64::try_from(*a)
+                    .ok()
+                    .zip(i64::try_from(*b).ok())
+                    .and_then(|(a, b)| a.checked_sub(b))
+                    .and_then(|v| u128::try_from(v).ok())
+                    .map(|v| {
+                        stats.constants_folded += 1;
+                        Rvalue::Use(Operand::ConstInt(v, None))
+                    })
             }
-            (BinOp::Mul, Operand::ConstInt(a), Operand::ConstInt(b)) => {
-                a.checked_mul(*b).map(|v| {
-                    stats.constants_folded += 1;
-                    Rvalue::Use(Operand::ConstInt(v))
-                })
+            (BinOp::Mul, Operand::ConstInt(a, None), Operand::ConstInt(b, None)) => {
+                i64::try_from(*a)
+                    .ok()
+                    .zip(i64::try_from(*b).ok())
+                    .and_then(|(a, b)| a.checked_mul(b))
+                    .and_then(|v| u128::try_from(v).ok())
+                    .map(|v| {
+                        stats.constants_folded += 1;
+                        Rvalue::Use(Operand::ConstInt(v, None))
+                    })
             }
-            (BinOp::Div, Operand::ConstInt(a), Operand::ConstInt(b)) => {
-                a.checked_div(*b).map(|v| {
-                    stats.constants_folded += 1;
-                    Rvalue::Use(Operand::ConstInt(v))
-                })
+            (BinOp::Div, Operand::ConstInt(a, None), Operand::ConstInt(b, None)) => {
+                i64::try_from(*a)
+                    .ok()
+                    .zip(i64::try_from(*b).ok())
+                    .and_then(|(a, b)| a.checked_div(b))
+                    .and_then(|v| u128::try_from(v).ok())
+                    .map(|v| {
+                        stats.constants_folded += 1;
+                        Rvalue::Use(Operand::ConstInt(v, None))
+                    })
             }
-            // Algebraic identities
-            (BinOp::Add, x, Operand::ConstInt(0)) | (BinOp::Add, Operand::ConstInt(0), x) => {
+            // Algebraic identities (preserve typed literal suffixes)
+            (BinOp::Add, x, Operand::ConstInt(0, None))
+            | (BinOp::Add, Operand::ConstInt(0, None), x) => {
                 stats.algebraic_simplifications += 1;
                 Some(Rvalue::Use(x.clone()))
             }
-            (BinOp::Sub, x, Operand::ConstInt(0)) => {
+            (BinOp::Sub, x, Operand::ConstInt(0, None)) => {
                 stats.algebraic_simplifications += 1;
                 Some(Rvalue::Use(x.clone()))
             }
-            (BinOp::Mul, x, Operand::ConstInt(1)) | (BinOp::Mul, Operand::ConstInt(1), x) => {
+            (BinOp::Mul, x, Operand::ConstInt(1, None))
+            | (BinOp::Mul, Operand::ConstInt(1, None), x) => {
                 stats.algebraic_simplifications += 1;
                 Some(Rvalue::Use(x.clone()))
             }
-            (BinOp::Mul, _, Operand::ConstInt(0)) | (BinOp::Mul, Operand::ConstInt(0), _) => {
+            (BinOp::Mul, other, Operand::ConstInt(0, None))
+            | (BinOp::Mul, Operand::ConstInt(0, None), other)
+                if !matches!(
+                    other,
+                    Operand::ConstInt(_, Some(_)) | Operand::ConstFloat(_, _)
+                ) =>
+            {
                 stats.algebraic_simplifications += 1;
-                Some(Rvalue::Use(Operand::ConstInt(0)))
+                Some(Rvalue::Use(Operand::ConstInt(0, None)))
             }
             (BinOp::Sub, Operand::Var(a), Operand::Var(b)) if a == b => {
                 stats.algebraic_simplifications += 1;
-                Some(Rvalue::Use(Operand::ConstInt(0)))
+                Some(Rvalue::Use(Operand::ConstInt(0, None)))
             }
             _ => None,
         },
@@ -383,10 +411,12 @@ impl BoundsEnv {
                 }
                 None
             }
-            Operand::ConstInt(k) if *k >= 0 => {
-                if let Some(&min_len) = self.min_slice_len.get(slice) {
-                    if *k < min_len {
-                        return Some(format!("const {k} < {min_len} <= {slice}.len()"));
+            Operand::ConstInt(k, _) => {
+                if let Ok(k_i64) = i64::try_from(*k) {
+                    if let Some(&min_len) = self.min_slice_len.get(slice) {
+                        if k_i64 < min_len {
+                            return Some(format!("const {k} < {min_len} <= {slice}.len()"));
+                        }
                     }
                 }
                 None
@@ -406,11 +436,18 @@ fn is_unsigned_int_type(ty: &TypeRef) -> bool {
 
 fn extract_int_lit(expr: &Expr) -> Option<i64> {
     match &expr.kind {
-        ExprKind::IntLit(k) => Some(*k),
+        ExprKind::IntLit(k, _) => i64::try_from(*k).ok(),
         ExprKind::Unary {
             op: UnaryOp::Neg,
             expr,
-        } => extract_int_lit(expr).and_then(i64::checked_neg),
+        } => {
+            if let ExprKind::IntLit(k, _) = &expr.kind {
+                if *k == i64::MIN.unsigned_abs() as u128 {
+                    return Some(i64::MIN);
+                }
+            }
+            extract_int_lit(expr).and_then(i64::checked_neg)
+        }
         _ => None,
     }
 }
@@ -509,7 +546,7 @@ fn eliminate_bounds_checks(stmts: &mut [MirStmt], env: &mut BoundsEnv, stats: &m
                 ..
             } => {
                 let mut inner_env = env.clone();
-                if matches!(start, Operand::ConstInt(0)) && !*inclusive {
+                if matches!(start, Operand::ConstInt(0, _)) && !*inclusive {
                     if let LoopBound::SliceLen(slice_name) = end {
                         inner_env.mark_in_bounds(var, slice_name);
                     }
@@ -594,7 +631,7 @@ fn plan_simd_loops(stmts: &mut [MirStmt], stats: &mut OptStats) {
                 simd_plan,
             } => {
                 plan_simd_loops(body, stats);
-                if matches!(start, Operand::ConstInt(0))
+                if matches!(start, Operand::ConstInt(0, _))
                     && !*inclusive
                     && matches!(end, LoopBound::SliceLen(_))
                 {

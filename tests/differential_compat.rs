@@ -60,33 +60,94 @@ fn existing_i64_cases_pass_three_way_equivalence() {
 }
 
 #[test]
-fn radix_integer_literals_expose_mismatch_against_raw_rustc() {
+fn radix_integer_literals_pass_three_way_equivalence() {
     let case = find_corpus_case("radix_integer_literals");
     let res = run_differential_case(case);
 
-    // Without xfail, a radix literal kernel must report a concrete mismatch rather than passing silently
-    let strict_case = DifferentialCase {
-        expected_failure: None,
-        ..*case
-    };
-    let strict_res = run_differential_case(&strict_case);
-
-    assert_eq!(res.status, CaseStatus::XFail);
-    assert_eq!(strict_res.status, CaseStatus::Fail);
     assert_eq!(
-        strict_res.failure_stage,
-        Some(FailureStage::RuttlOpt0Mismatch),
-        "expected radix literals (0xFF, 0b1010, 0o77) to diverge at ruttl_opt0_mismatch, got: {:?}",
-        strict_res
+        res.status,
+        CaseStatus::Pass,
+        "expected radix_integer_literals to pass three-way equivalence, got: {:?}",
+        res
     );
-    let diag = strict_res
-        .diagnostic
-        .as_deref()
-        .expect("mismatch must include diagnostic");
-    assert!(
-        diag.contains("328") && diag.contains("0"),
-        "expected diagnostic to show raw rustc output (328) vs Ruttl output (0), got: {diag}"
-    );
+}
+
+#[test]
+fn rust_numeric_literals_match_raw_rustc_three_way() {
+    let cases = [
+        DifferentialCase {
+            name: "hex_bin_octal_and_0x1f64",
+            ruttl_kernel: r#"
+                #[total]
+                pub fn numeric_radices() -> i64 {
+                    let a: i64 = 0xFF;
+                    let b: i64 = 0b1010_0101;
+                    let c: i64 = 0o755;
+                    let d: i64 = 0x1f64;
+                    return a + b + c + d;
+                }
+            "#,
+            harness_main: r#"
+                fn main() {
+                    println!("{}", numeric_radices());
+                }
+            "#,
+            expected_failure: None,
+        },
+        DifferentialCase {
+            name: "scientific_and_suffixed_floats",
+            ruttl_kernel: r#"
+                pub fn float_literals() -> f64 {
+                    let a: f64 = 1e6;
+                    let b: f64 = 1.5e-3;
+                    let c = 1f64;
+                    let d = 2.5f32 as f64;
+                    return a + b + c + d;
+                }
+            "#,
+            harness_main: r#"
+                fn main() {
+                    println!("{:.6}", float_literals());
+                }
+            "#,
+            expected_failure: None,
+        },
+        DifferentialCase {
+            name: "suffixed_wide_and_negative_bound_integers",
+            ruttl_kernel: r#"
+                #[total]
+                pub fn wide_ints() -> u64 {
+                    let max_u64 = 18446744073709551615u64;
+                    let small = 42u8 as u64;
+                    return max_u64 - small;
+                }
+
+                #[total]
+                pub fn min_i64() -> i64 {
+                    let lo: i64 = -9223372036854775808;
+                    return lo;
+                }
+            "#,
+            harness_main: r#"
+                fn main() {
+                    println!("{} {}", wide_ints(), min_i64());
+                }
+            "#,
+            expected_failure: None,
+        },
+    ];
+
+    for case in &cases {
+        let res = run_differential_case(case);
+        assert_eq!(
+            res.status,
+            CaseStatus::Pass,
+            "numeric literal differential case '{}' failed at {:?}: {}",
+            case.name,
+            res.failure_stage,
+            res.diagnostic.as_deref().unwrap_or("<no diagnostic>")
+        );
+    }
 }
 
 #[test]
@@ -125,10 +186,10 @@ fn known_frontend_bugs_fail_differential_oracle_instead_of_passing_silently() {
 
 #[test]
 fn report_marks_non_xfail_divergence_as_failed_and_emits_valid_json() {
-    let mut strict_radix = *find_corpus_case("radix_integer_literals");
-    strict_radix.expected_failure = None;
+    let mut strict_ref = *find_corpus_case("immutable_ref_param");
+    strict_ref.expected_failure = None;
 
-    let report = run_differential_corpus(&[*find_corpus_case("dot_product_i64"), strict_radix]);
+    let report = run_differential_corpus(&[*find_corpus_case("dot_product_i64"), strict_ref]);
     assert_eq!(report.total_count(), 2);
     assert_eq!(report.passed_count(), 1);
     assert_eq!(report.xfail_count(), 0);
@@ -138,6 +199,6 @@ fn report_marks_non_xfail_divergence_as_failed_and_emits_valid_json() {
     let json = report.to_json();
     assert!(json.contains("\"passed\": 1"));
     assert!(json.contains("\"total\": 2"));
-    assert!(json.contains("\"failure_stage\": \"ruttl_opt0_mismatch\""));
+    assert!(json.contains("\"failure_stage\":"));
     assert!(json.contains("\"diagnostic\":"));
 }

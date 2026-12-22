@@ -352,7 +352,7 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
                 ..
             } => {
                 let mut inner_env = env.clone();
-                if matches!(start, Operand::ConstInt(0)) && !*inclusive {
+                if matches!(start, Operand::ConstInt(0, _)) && !*inclusive {
                     inner_env.set_var_type(var.clone(), IntType::Usize);
                     inner_env.set_interval(var.clone(), IntType::Usize.bounds());
                     if let LoopBound::SliceLen(slice_name) = end {
@@ -667,7 +667,7 @@ fn is_float_type(ty: &TypeRef) -> bool {
 
 fn is_float_operand(op: &Operand, ctx: &VerifyCtx<'_>) -> bool {
     match op {
-        Operand::ConstFloat(_) => true,
+        Operand::ConstFloat(_, _) => true,
         Operand::Var(name) => ctx.float_vars.contains(name),
         _ => false,
     }
@@ -690,6 +690,7 @@ fn is_float_rvalue(rv: &Rvalue, ctx: &VerifyCtx<'_>) -> bool {
 fn infer_operand_int_type(op: &Operand, env: &ConstraintEnv) -> Option<IntType> {
     match op {
         Operand::Var(v) => env.get_var_type(v),
+        Operand::ConstInt(_, Some(suffix)) => Some(IntType::from_suffix(*suffix)),
         _ => None,
     }
 }
@@ -701,7 +702,7 @@ fn infer_rvalue_int_type(rv: &Rvalue, env: &ConstraintEnv, ctx: &VerifyCtx<'_>) 
             op: UnaryOp::Neg,
             operand,
         } => infer_operand_int_type(operand, env)
-            .or_else(|| matches!(operand, Operand::ConstInt(_)).then_some(IntType::I64)),
+            .or_else(|| matches!(operand, Operand::ConstInt(_, None)).then_some(IntType::I64)),
         Rvalue::Binary {
             op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::BitXor,
             lhs,
@@ -709,8 +710,9 @@ fn infer_rvalue_int_type(rv: &Rvalue, env: &ConstraintEnv, ctx: &VerifyCtx<'_>) 
         } => infer_operand_int_type(lhs, env)
             .or_else(|| infer_operand_int_type(rhs, env))
             .or_else(|| {
-                (matches!(lhs, Operand::ConstInt(_)) && matches!(rhs, Operand::ConstInt(_)))
-                    .then_some(IntType::I64)
+                (matches!(lhs, Operand::ConstInt(_, None))
+                    && matches!(rhs, Operand::ConstInt(_, None)))
+                .then_some(IntType::I64)
             }),
         Rvalue::IndexRead { slice, .. } => env.get_slice_elem_type(slice),
         Rvalue::SliceLen(_) => Some(IntType::Usize),
@@ -725,7 +727,7 @@ fn infer_rvalue_int_type(rv: &Rvalue, env: &ConstraintEnv, ctx: &VerifyCtx<'_>) 
 
 fn is_operand_non_zero(op: &Operand, env: &ConstraintEnv) -> bool {
     match op {
-        Operand::ConstInt(k) => *k != 0,
+        Operand::ConstInt(k, _) => *k != 0,
         Operand::Var(v) => env.is_var_non_zero(v),
         _ => false,
     }
@@ -746,12 +748,12 @@ fn stmts_always_return(stmts: &[MirStmt]) -> bool {
 fn operand_to_expr(op: &Operand, env: &ConstraintEnv) -> Expr {
     let span = Span::default();
     match op {
-        Operand::ConstInt(v) => Expr {
-            kind: ExprKind::IntLit(*v),
+        Operand::ConstInt(v, suffix) => Expr {
+            kind: ExprKind::IntLit(*v, *suffix),
             span,
         },
-        Operand::ConstFloat(v) => Expr {
-            kind: ExprKind::FloatLit(*v),
+        Operand::ConstFloat(v, suffix) => Expr {
+            kind: ExprKind::FloatLit(*v, *suffix),
             span,
         },
         Operand::ConstBool(b) => Expr {
@@ -831,8 +833,8 @@ fn substitute_expr(expr: &Expr, subst: &HashMap<&str, &Operand>) -> Expr {
     let span = expr.span;
     let kind = match &expr.kind {
         ExprKind::Ident(name) => match subst.get(name.as_str()) {
-            Some(Operand::ConstInt(v)) => ExprKind::IntLit(*v),
-            Some(Operand::ConstFloat(v)) => ExprKind::FloatLit(*v),
+            Some(Operand::ConstInt(v, suffix)) => ExprKind::IntLit(*v, *suffix),
+            Some(Operand::ConstFloat(v, suffix)) => ExprKind::FloatLit(*v, *suffix),
             Some(Operand::ConstBool(b)) => ExprKind::BoolLit(*b),
             Some(Operand::Var(arg_name)) => ExprKind::Ident(arg_name.clone()),
             None => ExprKind::Ident(name.clone()),
@@ -877,8 +879,14 @@ fn substitute_expr(expr: &Expr, subst: &HashMap<&str, &Operand>) -> Expr {
 
 fn format_expr(expr: &Expr) -> String {
     match &expr.kind {
-        ExprKind::IntLit(v) => v.to_string(),
-        ExprKind::FloatLit(v) => v.to_string(),
+        ExprKind::IntLit(v, suffix) => match suffix {
+            Some(s) => format!("{v}{s}"),
+            None => v.to_string(),
+        },
+        ExprKind::FloatLit(v, suffix) => match suffix {
+            Some(s) => format!("{v}{s}"),
+            None => v.to_string(),
+        },
         ExprKind::BoolLit(b) => b.to_string(),
         ExprKind::StrLit(s) => format!("{s:?}"),
         ExprKind::Ident(name) => name.clone(),
@@ -923,14 +931,16 @@ fn format_expr(expr: &Expr) -> String {
 fn is_operand_in_bounds(index: &Operand, slice: &str, env: &ConstraintEnv) -> bool {
     match index {
         Operand::Var(v) => env.is_var_in_bounds(v, slice),
-        Operand::ConstInt(k) => env.is_const_in_bounds(*k, slice),
+        Operand::ConstInt(k, _) => env.is_const_in_bounds(*k, slice),
         _ => false,
     }
 }
 
 fn eval_operand_interval(op: &Operand, env: &ConstraintEnv) -> Interval {
     match op {
-        Operand::ConstInt(k) => Interval::exact(*k as i128),
+        Operand::ConstInt(k, _) => {
+            i128::try_from(*k).map_or(Interval::at_least(i128::MAX), Interval::exact)
+        }
         Operand::Var(v) => env.get_interval(v),
         _ => Interval::TOP,
     }

@@ -504,17 +504,17 @@ impl Parser {
         self.with_depth(|this| {
             let tok = this.peek().clone();
             match tok.kind {
-                TokenKind::IntLit(v) => {
+                TokenKind::IntLit(v, suffix) => {
                     this.advance();
                     Ok(Expr {
-                        kind: ExprKind::IntLit(v),
+                        kind: ExprKind::IntLit(v, suffix),
                         span: tok.span,
                     })
                 }
-                TokenKind::FloatLit(v) => {
+                TokenKind::FloatLit(v, suffix) => {
                     this.advance();
                     Ok(Expr {
-                        kind: ExprKind::FloatLit(v),
+                        kind: ExprKind::FloatLit(v, suffix),
                         span: tok.span,
                     })
                 }
