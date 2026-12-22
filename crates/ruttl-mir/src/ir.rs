@@ -1,6 +1,8 @@
 use std::fmt;
 
-use ruttl_frontend::ast::{BinOp, Contract, PassthroughKind, TypeRef, UnaryOp, Visibility};
+use ruttl_frontend::ast::{
+    BinOp, Contract, FloatSuffix, IntSuffix, PassthroughKind, TypeRef, UnaryOp, Visibility,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirItemOrder {
@@ -55,8 +57,8 @@ pub struct MirLocal {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Operand {
-    ConstInt(i64),
-    ConstFloat(f64),
+    ConstInt(u128, Option<IntSuffix>),
+    ConstFloat(f64, Option<FloatSuffix>),
     ConstBool(bool),
     Var(String),
 }
@@ -64,13 +66,20 @@ pub enum Operand {
 impl fmt::Display for Operand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Operand::ConstInt(v) => write!(f, "{v}"),
-            Operand::ConstFloat(v) => {
-                if v.fract() == 0.0 {
-                    write!(f, "{v:.1}")
+            Operand::ConstInt(v, suffix) => match suffix {
+                Some(s) => write!(f, "{v}{s}"),
+                None => write!(f, "{v}"),
+            },
+            Operand::ConstFloat(v, suffix) => {
+                if v.is_finite() && v.fract() == 0.0 {
+                    write!(f, "{v:.1}")?;
                 } else {
-                    write!(f, "{v}")
+                    write!(f, "{v}")?;
                 }
+                if let Some(s) = suffix {
+                    write!(f, "{s}")?;
+                }
+                Ok(())
             }
             Operand::ConstBool(b) => write!(f, "{b}"),
             Operand::Var(v) => write!(f, "{v}"),

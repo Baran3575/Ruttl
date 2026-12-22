@@ -776,17 +776,17 @@ impl Parser {
         self.with_depth(|this| {
             let tok = this.peek().clone();
             match tok.kind {
-                TokenKind::IntLit(v) => {
+                TokenKind::IntLit(v, suffix) => {
                     this.advance();
                     Ok(Expr {
-                        kind: ExprKind::IntLit(v),
+                        kind: ExprKind::IntLit(v, suffix),
                         span: tok.span,
                     })
                 }
-                TokenKind::FloatLit(v) => {
+                TokenKind::FloatLit(v, suffix) => {
                     this.advance();
                     Ok(Expr {
-                        kind: ExprKind::FloatLit(v),
+                        kind: ExprKind::FloatLit(v, suffix),
                         span: tok.span,
                     })
                 }
@@ -1020,8 +1020,10 @@ fn token_to_rust_fragment(kind: &TokenKind) -> String {
         TokenKind::Where => "where".to_string(),
         TokenKind::Async => "async".to_string(),
         TokenKind::Ident(s) | TokenKind::Lifetime(s) => s.clone(),
-        TokenKind::IntLit(v) => v.to_string(),
-        TokenKind::FloatLit(v) => v.to_string(),
+        TokenKind::IntLit(v, Some(s)) => format!("{v}{s}"),
+        TokenKind::IntLit(v, None) => v.to_string(),
+        TokenKind::FloatLit(v, Some(s)) => format!("{v}{s}"),
+        TokenKind::FloatLit(v, None) => v.to_string(),
         TokenKind::StrLit(s) => format!("{s:?}"),
         TokenKind::LParen => "(".to_string(),
         TokenKind::RParen => ")".to_string(),

@@ -1,3 +1,4 @@
+use crate::ast::{FloatSuffix, IntSuffix};
 use crate::diagnostics::{Diagnostic, Span};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -32,8 +33,8 @@ pub enum TokenKind {
     // Literals & Identifiers
     Ident(String),
     Lifetime(String),
-    IntLit(i64),
-    FloatLit(f64),
+    IntLit(u128, Option<IntSuffix>),
+    FloatLit(f64, Option<FloatSuffix>),
     StrLit(String),
     // Delimiters
     LParen,
@@ -428,18 +429,160 @@ impl<'a> Lexer<'a> {
 
     fn lex_number(&mut self) -> Result<TokenKind, Diagnostic> {
         let start = self.pos;
+
+        // Check for radix prefix: 0x (hex), 0b (binary), 0o (octal)
+        if self.peek() == Some(b'0') {
+            let radix_info = match self.peek_next() {
+                Some(b'x') => Some((16u32, "hexadecimal")),
+                Some(b'b') => Some((2u32, "binary")),
+                Some(b'o') => Some((8u32, "octal")),
+                _ => None,
+            };
+
+            if let Some((radix, radix_name)) = radix_info {
+                self.pos += 2; // consume 0x / 0b / 0o
+                let digits_start = self.pos;
+                let mut has_digit = false;
+
+                while let Some(b) = self.peek() {
+                    if b == b'_' {
+                        self.pos += 1;
+                    } else if radix == 16 && b.is_ascii_hexdigit() {
+                        has_digit = true;
+                        self.pos += 1;
+                    } else if radix != 16 && b.is_ascii_digit() {
+                        let valid = match radix {
+                            2 => matches!(b, b'0' | b'1'),
+                            8 => matches!(b, b'0'..=b'7'),
+                            _ => unreachable!(),
+                        };
+                        if !valid {
+                            let ch = b as char;
+                            return Err(Diagnostic::error(
+                                format!("invalid digit '{ch}' in {radix_name} literal"),
+                                self.make_span(start, self.pos + 1),
+                            ));
+                        }
+                        has_digit = true;
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                let digits_end = self.pos;
+
+                // Optional integer suffix (e.g., u8, i64, usize)
+                while let Some(b) = self.peek() {
+                    if b.is_ascii_alphanumeric() || b == b'_' {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                if !has_digit {
+                    return Err(Diagnostic::error(
+                        format!("no valid digits found in {radix_name} literal"),
+                        self.make_span(start, self.pos),
+                    ));
+                }
+
+                let suffix_str = &self.src[digits_end..self.pos];
+                let suffix = if suffix_str.is_empty() {
+                    None
+                } else if let Some(s) = IntSuffix::parse(suffix_str) {
+                    Some(s)
+                } else {
+                    return Err(Diagnostic::error(
+                        format!("invalid suffix '{suffix_str}' for {radix_name} integer literal"),
+                        self.make_span(start, self.pos),
+                    ));
+                };
+
+                let cleaned: String = self.src[digits_start..digits_end]
+                    .chars()
+                    .filter(|&c| c != '_')
+                    .collect();
+
+                let val = u128::from_str_radix(&cleaned, radix).map_err(|_| {
+                    Diagnostic::error(
+                        format!(
+                            "integer literal '{}' overflows u128",
+                            &self.src[start..self.pos]
+                        ),
+                        self.make_span(start, self.pos),
+                    )
+                })?;
+
+                return Ok(TokenKind::IntLit(val, suffix));
+            }
+        }
+
+        // Base-10 integer or float literal
         let mut is_float = false;
         while let Some(b) = self.peek() {
             if b.is_ascii_digit() || b == b'_' {
-                self.pos += 1;
-            } else if b == b'.' && self.peek_next().is_some_and(|n| n.is_ascii_digit()) {
-                is_float = true;
                 self.pos += 1;
             } else {
                 break;
             }
         }
-        // Optional type suffix like i64, usize, f64
+
+        // Optional fractional part: keep `0..n` and `1.abs()` untouched
+        if self.peek() == Some(b'.') {
+            match self.peek_next() {
+                Some(n) if n.is_ascii_digit() => {
+                    is_float = true;
+                    self.pos += 1; // consume '.'
+                    while let Some(b) = self.peek() {
+                        if b.is_ascii_digit() || b == b'_' {
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                Some(b'.') => {}
+                Some(n) if n.is_ascii_alphabetic() || n == b'_' => {}
+                _ => {
+                    // Trailing decimal point float literal (e.g., `1.`)
+                    is_float = true;
+                    self.pos += 1;
+                }
+            }
+        }
+
+        // Optional scientific exponent: `e`/`E` with optional `+`/`-` and at least one digit
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let mut has_exp_digits = false;
+            while let Some(b) = self.peek() {
+                if b.is_ascii_digit() {
+                    has_exp_digits = true;
+                    self.pos += 1;
+                } else if b == b'_' {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if !has_exp_digits {
+                return Err(Diagnostic::error(
+                    format!(
+                        "expected at least one digit in exponent of '{}'",
+                        &self.src[start..self.pos]
+                    ),
+                    self.make_span(start, self.pos),
+                ));
+            }
+        }
+
+        // Optional type suffix like i64, usize, f32, f64
         let num_end = self.pos;
         while let Some(b) = self.peek() {
             if b.is_ascii_alphanumeric() || b == b'_' {
@@ -449,27 +592,62 @@ impl<'a> Lexer<'a> {
             }
         }
 
+        let suffix_str = &self.src[num_end..self.pos];
         let cleaned: String = self.src[start..num_end]
             .chars()
             .filter(|&c| c != '_')
             .collect();
 
         if is_float {
+            let suffix = if suffix_str.is_empty() {
+                None
+            } else if let Some(fs) = FloatSuffix::parse(suffix_str) {
+                Some(fs)
+            } else {
+                return Err(Diagnostic::error(
+                    format!("invalid suffix '{suffix_str}' for float literal"),
+                    self.make_span(start, self.pos),
+                ));
+            };
+
             let val = cleaned.parse::<f64>().map_err(|_| {
                 Diagnostic::error(
                     format!("invalid float literal '{cleaned}'"),
                     self.make_span(start, self.pos),
                 )
             })?;
-            Ok(TokenKind::FloatLit(val))
-        } else {
-            let val = cleaned.parse::<i64>().map_err(|_| {
+            Ok(TokenKind::FloatLit(val, suffix))
+        } else if let Some(fs) = FloatSuffix::parse(suffix_str) {
+            // Integer-shaped decimal literal with f32/f64 suffix (e.g., `1f64`)
+            let val = cleaned.parse::<f64>().map_err(|_| {
                 Diagnostic::error(
-                    format!("invalid integer literal '{cleaned}'"),
+                    format!("invalid float literal '{cleaned}'"),
                     self.make_span(start, self.pos),
                 )
             })?;
-            Ok(TokenKind::IntLit(val))
+            Ok(TokenKind::FloatLit(val, Some(fs)))
+        } else {
+            let suffix = if suffix_str.is_empty() {
+                None
+            } else if let Some(is) = IntSuffix::parse(suffix_str) {
+                Some(is)
+            } else {
+                return Err(Diagnostic::error(
+                    format!("invalid suffix '{suffix_str}' for integer literal"),
+                    self.make_span(start, self.pos),
+                ));
+            };
+
+            let val = cleaned.parse::<u128>().map_err(|_| {
+                Diagnostic::error(
+                    format!(
+                        "integer literal '{}' overflows u128",
+                        &self.src[start..self.pos]
+                    ),
+                    self.make_span(start, self.pos),
+                )
+            })?;
+            Ok(TokenKind::IntLit(val, suffix))
         }
     }
 

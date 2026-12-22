@@ -102,13 +102,20 @@ fn emit_function(func: &MirFunction, use_unchecked: bool, out: &mut String) -> R
 
 fn emit_contract_expr(expr: &Expr) -> Result<String, String> {
     match &expr.kind {
-        ExprKind::IntLit(v) => Ok(v.to_string()),
-        ExprKind::FloatLit(v) => {
-            if v.is_finite() && v.fract() == 0.0 {
-                Ok(format!("{v:.1}"))
+        ExprKind::IntLit(v, suffix) => Ok(match suffix {
+            Some(s) => format!("{v}{s}"),
+            None => v.to_string(),
+        }),
+        ExprKind::FloatLit(v, suffix) => {
+            let base = if v.is_finite() && v.fract() == 0.0 {
+                format!("{v:.1}")
             } else {
-                Ok(v.to_string())
-            }
+                v.to_string()
+            };
+            Ok(match suffix {
+                Some(s) => format!("{base}{s}"),
+                None => base,
+            })
         }
         ExprKind::BoolLit(b) => Ok(b.to_string()),
         ExprKind::StrLit(s) => Ok(format!("{s:?}")),
@@ -288,7 +295,7 @@ fn try_emit_simd_loop(
     out: &mut String,
 ) -> bool {
     let width = plan.vector_width;
-    if width < 2 || inclusive || !matches!(start, Operand::ConstInt(0)) {
+    if width < 2 || inclusive || !matches!(start, Operand::ConstInt(0, _)) {
         return false;
     }
     let LoopBound::SliceLen(bound_slice) = end else {
@@ -826,12 +833,19 @@ fn emit_rvalue(rv: &Rvalue, use_unchecked: bool) -> String {
 
 fn emit_operand(op: &Operand) -> String {
     match op {
-        Operand::ConstInt(v) => v.to_string(),
-        Operand::ConstFloat(v) => {
-            if v.fract() == 0.0 {
+        Operand::ConstInt(v, suffix) => match suffix {
+            Some(s) => format!("{v}{s}"),
+            None => v.to_string(),
+        },
+        Operand::ConstFloat(v, suffix) => {
+            let base = if v.is_finite() && v.fract() == 0.0 {
                 format!("{v:.1}")
             } else {
                 v.to_string()
+            };
+            match suffix {
+                Some(s) => format!("{base}{s}"),
+                None => base,
             }
         }
         Operand::ConstBool(b) => b.to_string(),

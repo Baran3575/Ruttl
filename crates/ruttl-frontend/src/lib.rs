@@ -262,12 +262,12 @@ mod tests {
 
         // Valid expression tokens missing trailing Eof.
         let expr = Parser::new(vec![Token {
-            kind: TokenKind::IntLit(42),
+            kind: TokenKind::IntLit(42, None),
             span: Span::new(0, 2),
         }])
         .parse_single_expr()
         .expect("single literal without trailing Eof should parse cleanly");
-        assert!(matches!(expr.kind, ExprKind::IntLit(42)));
+        assert!(matches!(expr.kind, ExprKind::IntLit(42, None)));
 
         // Unterminated unknown attribute missing both ']' and trailing Eof.
         let err = Parser::new(vec![
@@ -524,5 +524,152 @@ mod tests {
             "got: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn lexes_radix_integer_literals_and_hex_digits_before_suffix() {
+        use crate::ast::IntSuffix;
+
+        assert_eq!(
+            parse_expr("0xFF").unwrap().kind,
+            ExprKind::IntLit(0xFF, None)
+        );
+        assert_eq!(
+            parse_expr("0x_DEAD_BEEF").unwrap().kind,
+            ExprKind::IntLit(0xDEAD_BEEF, None)
+        );
+        // `f64` in `0x1f64` must be scanned as hex digits, not a float suffix.
+        assert_eq!(
+            parse_expr("0x1f64").unwrap().kind,
+            ExprKind::IntLit(0x1f64, None)
+        );
+        assert_eq!(
+            parse_expr("0xFFu8").unwrap().kind,
+            ExprKind::IntLit(0xFF, Some(IntSuffix::U8))
+        );
+        assert_eq!(
+            parse_expr("0xFF_i32").unwrap().kind,
+            ExprKind::IntLit(0xFF, Some(IntSuffix::I32))
+        );
+        assert_eq!(
+            parse_expr("0b1010").unwrap().kind,
+            ExprKind::IntLit(0b1010, None)
+        );
+        assert_eq!(
+            parse_expr("0b_1010_0101u16").unwrap().kind,
+            ExprKind::IntLit(0b1010_0101, Some(IntSuffix::U16))
+        );
+        assert_eq!(
+            parse_expr("0o77").unwrap().kind,
+            ExprKind::IntLit(0o77, None)
+        );
+        assert_eq!(
+            parse_expr("0o755_usize").unwrap().kind,
+            ExprKind::IntLit(0o755, Some(IntSuffix::Usize))
+        );
+    }
+
+    #[test]
+    fn lexes_scientific_notation_and_suffixed_floats_and_ints() {
+        use crate::ast::{FloatSuffix, IntSuffix, UnaryOp};
+
+        assert_eq!(
+            parse_expr("1e6").unwrap().kind,
+            ExprKind::FloatLit(1e6, None)
+        );
+        assert_eq!(
+            parse_expr("1.5e-3").unwrap().kind,
+            ExprKind::FloatLit(1.5e-3, None)
+        );
+        assert_eq!(
+            parse_expr("2.5E+2f32").unwrap().kind,
+            ExprKind::FloatLit(2.5e2, Some(FloatSuffix::F32))
+        );
+        assert_eq!(
+            parse_expr("1f64").unwrap().kind,
+            ExprKind::FloatLit(1.0, Some(FloatSuffix::F64))
+        );
+        assert_eq!(
+            parse_expr("42_f32").unwrap().kind,
+            ExprKind::FloatLit(42.0, Some(FloatSuffix::F32))
+        );
+        assert_eq!(
+            parse_expr("18446744073709551615u64").unwrap().kind,
+            ExprKind::IntLit(u64::MAX as u128, Some(IntSuffix::U64))
+        );
+        assert_eq!(
+            parse_expr("340282366920938463463374607431768211455u128")
+                .unwrap()
+                .kind,
+            ExprKind::IntLit(u128::MAX, Some(IntSuffix::U128))
+        );
+
+        let neg_min = parse_expr("-9223372036854775808").unwrap();
+        match neg_min.kind {
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr,
+            } => {
+                assert_eq!(
+                    expr.kind,
+                    ExprKind::IntLit(i64::MIN.unsigned_abs() as u128, None)
+                );
+            }
+            other => panic!("expected unary neg of 9223372036854775808, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preserves_ranges_and_method_calls_on_numeric_literals() {
+        use crate::lexer::{Lexer, TokenKind};
+
+        let range_tokens = Lexer::new("0..n").tokenize().unwrap();
+        assert_eq!(range_tokens[0].kind, TokenKind::IntLit(0, None));
+        assert_eq!(range_tokens[1].kind, TokenKind::DotDot);
+        assert_eq!(range_tokens[2].kind, TokenKind::Ident("n".to_string()));
+
+        let method_expr = parse_expr("1.abs()").unwrap();
+        match method_expr.kind {
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                assert_eq!(receiver.kind, ExprKind::IntLit(1, None));
+                assert_eq!(method, "abs");
+                assert!(args.is_empty());
+            }
+            other => panic!("expected method call 1.abs(), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_numeric_literals_with_diagnostics() {
+        for bad in [
+            "0x",
+            "0x_",
+            "0x_u8",
+            "0b",
+            "0o",
+            "0b102",
+            "0o78",
+            "0b10f64",
+            "0o77f32",
+            "1e",
+            "1e+",
+            "1e-",
+            "1e_",
+            "123foo",
+            "1.5i32",
+            "1e6u64",
+            "0xFFbar",
+            "340282366920938463463374607431768211456",
+        ] {
+            let err = parse_expr(bad).unwrap_err();
+            assert!(
+                !err.message.is_empty(),
+                "expected non-empty diagnostic for malformed literal '{bad}'"
+            );
+        }
     }
 }

@@ -1021,7 +1021,7 @@ fn unchecked_index_read_in_if_and_while_conditions_is_rejected() {
             ret_ty: TypeRef::Named("i64".to_string()),
             contracts: Vec::new(),
             locals: Vec::new(),
-            body: vec![stmt, MirStmt::Return(Some(Operand::ConstInt(0)))],
+            body: vec![stmt, MirStmt::Return(Some(Operand::ConstInt(0, None)))],
         }],
         passthrough_items: Vec::new(),
         item_order: Vec::new(),

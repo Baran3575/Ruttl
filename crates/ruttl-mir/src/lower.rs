@@ -292,8 +292,8 @@ impl Lowerer {
 
     fn lower_expr_to_rvalue(&mut self, expr: &Expr, out: &mut Vec<MirStmt>) -> Rvalue {
         match &expr.kind {
-            ExprKind::IntLit(v) => Rvalue::Use(Operand::ConstInt(*v)),
-            ExprKind::FloatLit(v) => Rvalue::Use(Operand::ConstFloat(*v)),
+            ExprKind::IntLit(v, suffix) => Rvalue::Use(Operand::ConstInt(*v, *suffix)),
+            ExprKind::FloatLit(v, suffix) => Rvalue::Use(Operand::ConstFloat(*v, *suffix)),
             ExprKind::BoolLit(b) => Rvalue::Use(Operand::ConstBool(*b)),
             ExprKind::Ident(name) => Rvalue::Use(Operand::Var(name.clone())),
             ExprKind::Unary { op, expr } => {
@@ -389,8 +389,8 @@ impl Lowerer {
 
     fn lower_expr_to_operand(&mut self, expr: &Expr, out: &mut Vec<MirStmt>) -> Operand {
         match &expr.kind {
-            ExprKind::IntLit(v) => Operand::ConstInt(*v),
-            ExprKind::FloatLit(v) => Operand::ConstFloat(*v),
+            ExprKind::IntLit(v, suffix) => Operand::ConstInt(*v, *suffix),
+            ExprKind::FloatLit(v, suffix) => Operand::ConstFloat(*v, *suffix),
             ExprKind::BoolLit(b) => Operand::ConstBool(*b),
             ExprKind::Ident(name) => Operand::Var(name.clone()),
             _ => {

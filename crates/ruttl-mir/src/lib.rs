@@ -74,8 +74,8 @@ mod tests {
     }
 
     #[test]
-    fn does_not_fold_overflowing_constants_or_min_div_neg_one() {
-        use ruttl_frontend::ast::{BinOp, TypeRef, Visibility};
+    fn does_not_fold_overflowing_constants_or_suffixed_literals() {
+        use ruttl_frontend::ast::{BinOp, IntSuffix, TypeRef, Visibility};
 
         let mut mir = MirProgram {
             functions: vec![MirFunction {
@@ -99,8 +99,8 @@ mod tests {
                         ty: Some(TypeRef::Named("i64".to_string())),
                         rvalue: Rvalue::Binary {
                             op: BinOp::Add,
-                            lhs: Operand::ConstInt(i64::MAX),
-                            rhs: Operand::ConstInt(1),
+                            lhs: Operand::ConstInt(i64::MAX as u128, None),
+                            rhs: Operand::ConstInt(1, None),
                         },
                     },
                     MirStmt::Let {
@@ -109,8 +109,8 @@ mod tests {
                         ty: Some(TypeRef::Named("i64".to_string())),
                         rvalue: Rvalue::Binary {
                             op: BinOp::Sub,
-                            lhs: Operand::ConstInt(i64::MIN),
-                            rhs: Operand::ConstInt(1),
+                            lhs: Operand::ConstInt(0, None),
+                            rhs: Operand::ConstInt(1, None),
                         },
                     },
                     MirStmt::Let {
@@ -119,8 +119,8 @@ mod tests {
                         ty: Some(TypeRef::Named("i64".to_string())),
                         rvalue: Rvalue::Binary {
                             op: BinOp::Mul,
-                            lhs: Operand::ConstInt(i64::MAX),
-                            rhs: Operand::ConstInt(2),
+                            lhs: Operand::ConstInt(i64::MAX as u128, None),
+                            rhs: Operand::ConstInt(2, None),
                         },
                     },
                     MirStmt::Let {
@@ -129,8 +129,18 @@ mod tests {
                         ty: Some(TypeRef::Named("i64".to_string())),
                         rvalue: Rvalue::Binary {
                             op: BinOp::Div,
-                            lhs: Operand::ConstInt(i64::MIN),
-                            rhs: Operand::ConstInt(-1),
+                            lhs: Operand::ConstInt(10, None),
+                            rhs: Operand::ConstInt(0, None),
+                        },
+                    },
+                    MirStmt::Let {
+                        name: "e".to_string(),
+                        mutable: false,
+                        ty: Some(TypeRef::Named("u8".to_string())),
+                        rvalue: Rvalue::Binary {
+                            op: BinOp::Add,
+                            lhs: Operand::ConstInt(200, Some(IntSuffix::U8)),
+                            rhs: Operand::ConstInt(100, Some(IntSuffix::U8)),
                         },
                     },
                     MirStmt::Return(Some(Operand::Var("d".to_string()))),
@@ -152,7 +162,7 @@ mod tests {
         );
 
         assert_eq!(stats.constants_folded, 0);
-        for stmt in &mir.functions[0].body[..4] {
+        for stmt in &mir.functions[0].body[..5] {
             assert!(
                 matches!(
                     stmt,
@@ -161,7 +171,7 @@ mod tests {
                         ..
                     }
                 ),
-                "overflowing constant expression must remain unfolded: {stmt:?}"
+                "overflowing or suffixed constant expression must remain unfolded: {stmt:?}"
             );
         }
     }
