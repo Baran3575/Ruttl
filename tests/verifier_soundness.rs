@@ -989,13 +989,20 @@ fn postcondition_supports_ne_only_when_interval_excludes_constant() {
 
 #[test]
 fn unchecked_index_read_in_if_and_while_conditions_is_rejected() {
-    use ruttl_frontend::ast::TypeRef;
+    use ruttl_frontend::ast::{TypeRef, Visibility};
     use ruttl_mir::{MirFunction, MirParam, MirProgram, Operand};
 
     let make_prog = |stmt: MirStmt| MirProgram {
         functions: vec![MirFunction {
             is_pub: true,
+            visibility: Visibility::Public,
+            is_const: false,
+            is_async: false,
+            is_unsafe: false,
+            abi: None,
             name: "cond_oob".to_string(),
+            generics: Vec::new(),
+            where_clause: Vec::new(),
             params: vec![
                 MirParam {
                     name: "a".to_string(),
@@ -1016,6 +1023,8 @@ fn unchecked_index_read_in_if_and_while_conditions_is_rejected() {
             locals: Vec::new(),
             body: vec![stmt, MirStmt::Return(Some(Operand::ConstInt(0, None)))],
         }],
+        passthrough_items: Vec::new(),
+        item_order: Vec::new(),
     };
 
     let if_prog = make_prog(MirStmt::If {
@@ -1251,6 +1260,65 @@ fn total_rejects_division_by_zero_min_div_neg_one_and_checked_indexing() {
         .errors
         .iter()
         .any(|e| e.kind == VerificationKind::Totality));
+}
+
+#[test]
+fn verifier_and_bce_work_alongside_passthrough_items_in_source_order() {
+    let src = r#"
+        use std::cmp::max;
+
+        #[derive(Debug, Clone, Copy)]
+        pub struct Config {
+            pub bias: i64,
+        }
+
+        impl Config {
+            pub fn effective_bias(&self) -> i64 {
+                max(self.bias, 0)
+            }
+        }
+
+        #[requires(a.len() == b.len())]
+        pub fn verified_dot(a: &[i64], b: &[i64]) -> i64 {
+            let mut acc: i64 = 0;
+            for i in 0..a.len() {
+                acc += a[i] * b[i];
+            }
+            return acc;
+        }
+
+        pub fn unverified_read(a: &[i64], idx: usize) -> i64 {
+            return a[idx];
+        }
+    "#;
+
+    let ast = parse_source(src).expect("mixed module should parse");
+    let mut mir = Lowerer::lower_program(&ast);
+    assert_eq!(mir.passthrough_items.len(), 3);
+    assert_eq!(mir.functions.len(), 2);
+
+    let stats = optimize_program(&mut mir, OptConfig::for_level(3));
+    let report = verify_program(&mir);
+    assert!(report.is_ok(), "errors: {:?}", report.functions);
+    assert_eq!(stats.bounds_checks_total, 3);
+    assert_eq!(stats.bounds_checks_eliminated, 2);
+    assert_eq!(report.total_verified_unchecked(), 2);
+
+    let emitted = emit_rust(&mir, true);
+    let use_pos = emitted.find("use std::cmp::max;").unwrap();
+    let struct_pos = emitted.find("pub struct Config").unwrap();
+    let impl_pos = emitted.find("impl Config").unwrap();
+    let fn_pos = emitted.find("pub fn verified_dot").unwrap();
+    assert!(use_pos < struct_pos && struct_pos < impl_pos && impl_pos < fn_pos);
+
+    // Tampering with the unverified function must still be caught by the verifier.
+    force_all_unchecked(&mut mir.functions[1].body);
+    let tampered = verify_program(&mir);
+    assert!(!tampered.is_ok());
+    assert!(tampered.functions[1]
+        .errors
+        .iter()
+        .any(|e| e.kind == VerificationKind::BoundsSoundness));
 }
 
 #[test]

@@ -18,8 +18,21 @@ pub enum TokenKind {
     False,
     As,
     Const,
+    Struct,
+    Enum,
+    Trait,
+    Impl,
+    Use,
+    Mod,
+    Type,
+    Static,
+    Extern,
+    Unsafe,
+    Where,
+    Async,
     // Literals & Identifiers
     Ident(String),
+    Lifetime(String),
     IntLit(u128, Option<IntSuffix>),
     FloatLit(f64, Option<FloatSuffix>),
     StrLit(String),
@@ -75,15 +88,25 @@ pub struct Lexer<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    base_offset: usize,
 }
 
 impl<'a> Lexer<'a> {
     pub fn new(src: &'a str) -> Self {
+        Self::new_with_offset(src, 0)
+    }
+
+    pub fn new_with_offset(src: &'a str, base_offset: usize) -> Self {
         Self {
             src,
             bytes: src.as_bytes(),
             pos: 0,
+            base_offset,
         }
+    }
+
+    fn make_span(&self, start: usize, end: usize) -> Span {
+        Span::new(self.base_offset + start, self.base_offset + end)
     }
 
     pub fn tokenize(mut self) -> Result<Vec<Token>, Diagnostic> {
@@ -94,7 +117,7 @@ impl<'a> Lexer<'a> {
             let Some(b) = self.peek() else {
                 tokens.push(Token {
                     kind: TokenKind::Eof,
-                    span: Span::new(start, start),
+                    span: self.make_span(start, start),
                 });
                 break;
             };
@@ -261,20 +284,21 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 b'"' => self.lex_string()?,
+                b'\'' => self.lex_lifetime()?,
                 b'0'..=b'9' => self.lex_number()?,
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.lex_ident_or_keyword(),
                 other => {
                     let ch = self.src[self.pos..].chars().next().unwrap_or(other as char);
                     return Err(Diagnostic::error(
                         format!("unexpected character '{ch}'"),
-                        Span::new(start, start + ch.len_utf8()),
+                        self.make_span(start, start + ch.len_utf8()),
                     ));
                 }
             };
 
             tokens.push(Token {
                 kind,
-                span: Span::new(start, self.pos),
+                span: self.make_span(start, self.pos),
             });
         }
         Ok(tokens)
@@ -333,7 +357,7 @@ impl<'a> Lexer<'a> {
                         (None, _) => {
                             return Err(Diagnostic::error(
                                 "unterminated block comment",
-                                Span::new(start, self.pos),
+                                self.make_span(start, self.pos),
                             ));
                         }
                     }
@@ -357,7 +381,7 @@ impl<'a> Lexer<'a> {
                     let Some(esc) = self.next_char() else {
                         return Err(Diagnostic::error(
                             "unterminated escape sequence in string literal",
-                            Span::new(start, self.pos),
+                            self.make_span(start, self.pos),
                         ));
                     };
                     match esc {
@@ -374,7 +398,32 @@ impl<'a> Lexer<'a> {
         }
         Err(Diagnostic::error(
             "unterminated string literal",
-            Span::new(start, self.pos),
+            self.make_span(start, self.pos),
+        ))
+    }
+
+    fn lex_lifetime(&mut self) -> Result<TokenKind, Diagnostic> {
+        let start = self.pos;
+        if let Some(next) = self.peek_next() {
+            if next.is_ascii_alphabetic() || next == b'_' {
+                let mut end = self.pos + 2;
+                while let Some(&b) = self.bytes.get(end) {
+                    if b.is_ascii_alphanumeric() || b == b'_' {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                // Make sure this is a lifetime (e.g. `'a`, `'static`, `'_`) and not a char literal `'a'`.
+                if self.bytes.get(end) != Some(&b'\'') {
+                    self.pos = end;
+                    return Ok(TokenKind::Lifetime(self.src[start..end].to_string()));
+                }
+            }
+        }
+        Err(Diagnostic::error(
+            "unexpected character '''",
+            self.make_span(start, start + 1),
         ))
     }
 
@@ -411,7 +460,7 @@ impl<'a> Lexer<'a> {
                             let ch = b as char;
                             return Err(Diagnostic::error(
                                 format!("invalid digit '{ch}' in {radix_name} literal"),
-                                Span::new(start, self.pos + 1),
+                                self.make_span(start, self.pos + 1),
                             ));
                         }
                         has_digit = true;
@@ -435,7 +484,7 @@ impl<'a> Lexer<'a> {
                 if !has_digit {
                     return Err(Diagnostic::error(
                         format!("no valid digits found in {radix_name} literal"),
-                        Span::new(start, self.pos),
+                        self.make_span(start, self.pos),
                     ));
                 }
 
@@ -447,7 +496,7 @@ impl<'a> Lexer<'a> {
                 } else {
                     return Err(Diagnostic::error(
                         format!("invalid suffix '{suffix_str}' for {radix_name} integer literal"),
-                        Span::new(start, self.pos),
+                        self.make_span(start, self.pos),
                     ));
                 };
 
@@ -462,7 +511,7 @@ impl<'a> Lexer<'a> {
                             "integer literal '{}' overflows u128",
                             &self.src[start..self.pos]
                         ),
-                        Span::new(start, self.pos),
+                        self.make_span(start, self.pos),
                     )
                 })?;
 
@@ -528,7 +577,7 @@ impl<'a> Lexer<'a> {
                         "expected at least one digit in exponent of '{}'",
                         &self.src[start..self.pos]
                     ),
-                    Span::new(start, self.pos),
+                    self.make_span(start, self.pos),
                 ));
             }
         }
@@ -557,14 +606,14 @@ impl<'a> Lexer<'a> {
             } else {
                 return Err(Diagnostic::error(
                     format!("invalid suffix '{suffix_str}' for float literal"),
-                    Span::new(start, self.pos),
+                    self.make_span(start, self.pos),
                 ));
             };
 
             let val = cleaned.parse::<f64>().map_err(|_| {
                 Diagnostic::error(
                     format!("invalid float literal '{cleaned}'"),
-                    Span::new(start, self.pos),
+                    self.make_span(start, self.pos),
                 )
             })?;
             Ok(TokenKind::FloatLit(val, suffix))
@@ -573,7 +622,7 @@ impl<'a> Lexer<'a> {
             let val = cleaned.parse::<f64>().map_err(|_| {
                 Diagnostic::error(
                     format!("invalid float literal '{cleaned}'"),
-                    Span::new(start, self.pos),
+                    self.make_span(start, self.pos),
                 )
             })?;
             Ok(TokenKind::FloatLit(val, Some(fs)))
@@ -585,7 +634,7 @@ impl<'a> Lexer<'a> {
             } else {
                 return Err(Diagnostic::error(
                     format!("invalid suffix '{suffix_str}' for integer literal"),
-                    Span::new(start, self.pos),
+                    self.make_span(start, self.pos),
                 ));
             };
 
@@ -595,7 +644,7 @@ impl<'a> Lexer<'a> {
                         "integer literal '{}' overflows u128",
                         &self.src[start..self.pos]
                     ),
-                    Span::new(start, self.pos),
+                    self.make_span(start, self.pos),
                 )
             })?;
             Ok(TokenKind::IntLit(val, suffix))
@@ -627,6 +676,18 @@ impl<'a> Lexer<'a> {
             "false" => TokenKind::False,
             "as" => TokenKind::As,
             "const" => TokenKind::Const,
+            "struct" => TokenKind::Struct,
+            "enum" => TokenKind::Enum,
+            "trait" => TokenKind::Trait,
+            "impl" => TokenKind::Impl,
+            "use" => TokenKind::Use,
+            "mod" => TokenKind::Mod,
+            "type" => TokenKind::Type,
+            "static" => TokenKind::Static,
+            "extern" => TokenKind::Extern,
+            "unsafe" => TokenKind::Unsafe,
+            "where" => TokenKind::Where,
+            "async" => TokenKind::Async,
             _ => TokenKind::Ident(text.to_string()),
         }
     }

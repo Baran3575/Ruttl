@@ -75,10 +75,18 @@ fn cmd_check(args: &[String]) -> ExitCode {
     match parse_source(&src) {
         Ok(ast) => {
             let mir = Lowerer::lower_program(&ast);
-            println!(
-                "ok: checked '{file}' ({} function(s) lowered to MIR)",
-                mir.functions.len()
-            );
+            if mir.passthrough_items.is_empty() {
+                println!(
+                    "ok: checked '{file}' ({} function(s) lowered to MIR)",
+                    mir.functions.len()
+                );
+            } else {
+                println!(
+                    "ok: checked '{file}' ({} function(s) lowered to MIR, {} passthrough item(s))",
+                    mir.functions.len(),
+                    mir.passthrough_items.len()
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(diag) => {

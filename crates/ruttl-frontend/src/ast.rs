@@ -97,13 +97,68 @@ pub struct Program {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
-    Function(Function),
+    Function(Box<Function>),
+    Passthrough(PassthroughItem),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassthroughKind {
+    Struct,
+    Enum,
+    Trait,
+    Impl,
+    Use,
+    Mod,
+    TypeAlias,
+    Static,
+    Const,
+    ExternBlock,
+    ExternCrate,
+    InnerAttr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassthroughItem {
+    pub kind: PassthroughKind,
+    pub source: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Visibility {
+    #[default]
+    Private,
+    Public,
+    Restricted(String),
+}
+
+impl Visibility {
+    pub fn is_public(&self) -> bool {
+        !matches!(self, Visibility::Private)
+    }
+
+    pub fn to_rust_prefix(&self) -> String {
+        match self {
+            Visibility::Private => String::new(),
+            Visibility::Public => "pub ".to_string(),
+            Visibility::Restricted(scope) => format!("pub({scope}) "),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function {
     pub is_pub: bool,
+    pub visibility: Visibility,
+    pub is_const: bool,
+    pub is_async: bool,
+    pub is_unsafe: bool,
+    /// Optional `extern` ABI modifier: `None` = Rust ABI, `Some(None)` = `extern fn`,
+    /// `Some(Some("C"))` = `extern "C" fn`.
+    pub abi: Option<Option<String>>,
     pub name: String,
+    pub generics: Vec<String>,
+    pub where_clause: Vec<String>,
     pub contracts: Vec<Contract>,
     pub params: Vec<Param>,
     pub ret_ty: Option<TypeRef>,
@@ -138,34 +193,96 @@ pub struct Param {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeRef {
     Named(String),
-    Slice { mutable: bool, elem: Box<TypeRef> },
+    Generic {
+        name: String,
+        args: Vec<TypeRef>,
+    },
+    Ref {
+        lifetime: Option<String>,
+        mutable: bool,
+        inner: Box<TypeRef>,
+    },
+    Slice {
+        mutable: bool,
+        elem: Box<TypeRef>,
+    },
+    BareSlice(Box<TypeRef>),
+    Tuple(Vec<TypeRef>),
     Unit,
 }
 
 impl TypeRef {
     pub fn to_rust_string(&self) -> String {
-        let mut slices = Vec::new();
-        let mut current = self;
-        while let TypeRef::Slice { mutable, elem } = current {
-            slices.push(*mutable);
-            current = elem;
+        enum Task<'a> {
+            Type(&'a TypeRef),
+            Text(&'a str),
         }
-        let base = match current {
-            TypeRef::Named(name) => name.as_str(),
-            TypeRef::Unit => "()",
-            TypeRef::Slice { .. } => unreachable!(),
-        };
-        let mut out = String::with_capacity(base.len() + slices.len() * 6);
-        for &mutable in &slices {
-            if mutable {
-                out.push_str("&mut [");
-            } else {
-                out.push_str("&[");
+
+        let mut out = String::new();
+        let mut stack = vec![Task::Type(self)];
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Text(s) => out.push_str(s),
+                Task::Type(ty) => match ty {
+                    TypeRef::Named(name) => out.push_str(name),
+                    TypeRef::Unit => out.push_str("()"),
+                    TypeRef::Slice { mutable, elem } => {
+                        if *mutable {
+                            out.push_str("&mut [");
+                        } else {
+                            out.push_str("&[");
+                        }
+                        stack.push(Task::Text("]"));
+                        stack.push(Task::Type(elem));
+                    }
+                    TypeRef::BareSlice(elem) => {
+                        out.push('[');
+                        stack.push(Task::Text("]"));
+                        stack.push(Task::Type(elem));
+                    }
+                    TypeRef::Ref {
+                        lifetime,
+                        mutable,
+                        inner,
+                    } => {
+                        out.push('&');
+                        if let Some(lt) = lifetime {
+                            out.push_str(lt);
+                            out.push(' ');
+                        }
+                        if *mutable {
+                            out.push_str("mut ");
+                        }
+                        stack.push(Task::Type(inner));
+                    }
+                    TypeRef::Generic { name, args } => {
+                        out.push_str(name);
+                        if !args.is_empty() {
+                            out.push('<');
+                            stack.push(Task::Text(">"));
+                            for (idx, arg) in args.iter().enumerate().rev() {
+                                stack.push(Task::Type(arg));
+                                if idx > 0 {
+                                    stack.push(Task::Text(", "));
+                                }
+                            }
+                        }
+                    }
+                    TypeRef::Tuple(elems) => {
+                        out.push('(');
+                        stack.push(Task::Text(")"));
+                        if elems.len() == 1 {
+                            stack.push(Task::Text(","));
+                        }
+                        for (idx, elem) in elems.iter().enumerate().rev() {
+                            stack.push(Task::Type(elem));
+                            if idx > 0 {
+                                stack.push(Task::Text(", "));
+                            }
+                        }
+                    }
+                },
             }
-        }
-        out.push_str(base);
-        for _ in 0..slices.len() {
-            out.push(']');
         }
         out
     }
@@ -177,17 +294,21 @@ impl TypeRef {
 
 impl Drop for TypeRef {
     fn drop(&mut self) {
-        let mut current = match self {
-            TypeRef::Slice { elem, .. } => Some(std::mem::replace(elem.as_mut(), TypeRef::Unit)),
-            _ => None,
+        let mut stack = Vec::new();
+        let push_children = |ty: &mut TypeRef, stack: &mut Vec<TypeRef>| match ty {
+            TypeRef::Slice { elem, .. }
+            | TypeRef::BareSlice(elem)
+            | TypeRef::Ref { inner: elem, .. } => {
+                stack.push(std::mem::replace(elem.as_mut(), TypeRef::Unit));
+            }
+            TypeRef::Generic { args, .. } | TypeRef::Tuple(args) => {
+                stack.append(args);
+            }
+            TypeRef::Named(_) | TypeRef::Unit => {}
         };
-        while let Some(mut node) = current {
-            current = match &mut node {
-                TypeRef::Slice { elem, .. } => {
-                    Some(std::mem::replace(elem.as_mut(), TypeRef::Unit))
-                }
-                _ => None,
-            };
+        push_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            push_children(&mut node, &mut stack);
         }
     }
 }
