@@ -133,6 +133,7 @@ fn boundary_assert_emitted_and_panics_safely_on_contract_violation() {
             output_path: None,
             use_unchecked: true,
             target_cpu: None,
+            ..CompileOptions::default()
         },
     )
     .expect("unchecked compilation should succeed");
@@ -146,6 +147,7 @@ fn boundary_assert_emitted_and_panics_safely_on_contract_violation() {
             output_path: None,
             use_unchecked: false,
             target_cpu: None,
+            ..CompileOptions::default()
         },
     )
     .expect("checked compilation should succeed");
@@ -344,6 +346,7 @@ fn contract_assertion_lowering_handles_all_expression_kinds() {
             output_path: None,
             use_unchecked: true,
             target_cpu: None,
+            ..CompileOptions::default()
         },
     )
     .expect("complex contract should compile");
@@ -1316,4 +1319,159 @@ fn verifier_and_bce_work_alongside_passthrough_items_in_source_order() {
         .errors
         .iter()
         .any(|e| e.kind == VerificationKind::BoundsSoundness));
+}
+
+#[test]
+fn stencil_3pt_eliminates_all_bounds_checks_verifies_and_runs_unchecked() {
+    let src = r#"
+        #[requires(input.len() == output.len())]
+        pub fn stencil_3pt(input: &[f64], output: &mut [f64]) {
+            let n = input.len();
+            for i in 1..n - 1 {
+                output[i] = 0.25 * input[i - 1] + 0.5 * input[i] + 0.25 * input[i + 1];
+            }
+        }
+    "#;
+    let art = compile_source(
+        src,
+        &CompileOptions {
+            opt_level: 3,
+            verify: true,
+            crate_type: CrateType::Lib,
+            output_path: None,
+            use_unchecked: true,
+            target_cpu: None,
+            ..CompileOptions::default()
+        },
+    )
+    .expect("stencil_3pt should compile and verify cleanly");
+
+    assert!(art.verification.is_ok(), "errors: {:?}", art.verification);
+    assert_eq!(art.opt_stats.bounds_checks_total, 4);
+    assert_eq!(art.opt_stats.bounds_checks_eliminated, 4);
+    assert_eq!(art.verification.total_verified_unchecked(), 4);
+    assert!(
+        art.timings.verify_us < 1_000,
+        "verify_us={} exceeded 1ms",
+        art.timings.verify_us
+    );
+    assert_eq!(
+        art.emitted_rust.matches("input.get_unchecked(").count(),
+        3,
+        "expected 3 unchecked reads on input:\n{}",
+        art.emitted_rust
+    );
+    assert_eq!(
+        art.emitted_rust
+            .matches("output.get_unchecked_mut(")
+            .count(),
+        1,
+        "expected 1 unchecked write on output:\n{}",
+        art.emitted_rust
+    );
+    assert!(
+        !art.emitted_rust.contains("input["),
+        "no checked input reads should remain:\n{}",
+        art.emitted_rust
+    );
+    assert!(
+        !art.emitted_rust.contains("output["),
+        "no checked output writes should remain:\n{}",
+        art.emitted_rust
+    );
+
+    let tmp_dir = std::env::temp_dir().join("ruttl_soundness_tests");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let bin_path = tmp_dir.join(format!("stencil_3pt_ok_{}", std::process::id()));
+    let harness = format!(
+        "{}\nfn main() {{\n    let input = [0.0f64, 4.0, 8.0, 12.0, 16.0];\n    let mut output = [0.0f64; 5];\n    stencil_3pt(&input, &mut output);\n    println!(\"{{:?}}\", output);\n}}\n",
+        art.emitted_rust
+    );
+    compile_rust_with_rustc(&harness, &bin_path, CrateType::Bin, 3, None)
+        .expect("emitted stencil_3pt should compile with rustc");
+    let out = Command::new(&bin_path)
+        .output()
+        .expect("stencil_3pt binary should run");
+    let _ = std::fs::remove_file(&bin_path);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "[0.0, 4.0, 8.0, 12.0, 0.0]"
+    );
+}
+
+#[test]
+fn negative_stencil_loops_keep_bounds_checks_and_reject_tampered_mir() {
+    let cases = [
+        (
+            "start_0_read_i_minus_1",
+            r#"
+                #[requires(input.len() == output.len())]
+                pub fn bad_stencil_lo(input: &[f64], output: &mut [f64]) {
+                    let n = input.len();
+                    for i in 0..n - 1 {
+                        output[i] = input[i - 1];
+                    }
+                }
+            "#,
+            2usize,
+            1usize,
+        ),
+        (
+            "end_n_read_i_plus_1",
+            r#"
+                #[requires(input.len() == output.len())]
+                pub fn bad_stencil_hi(input: &[f64], output: &mut [f64]) {
+                    let n = input.len();
+                    for i in 1..n {
+                        output[i] = input[i + 1];
+                    }
+                }
+            "#,
+            2usize,
+            1usize,
+        ),
+    ];
+
+    for (label, src, expected_total, expected_eliminated) in cases {
+        let ast = parse_source(src).unwrap();
+        let mut mir = Lowerer::lower_program(&ast);
+        let stats = optimize_program(&mut mir, OptConfig::for_level(3));
+        assert_eq!(stats.bounds_checks_total, expected_total, "{label}");
+        assert_eq!(
+            stats.bounds_checks_eliminated, expected_eliminated,
+            "{label}"
+        );
+
+        let clean_report = verify_program(&mir);
+        assert!(
+            clean_report.is_ok(),
+            "{label}: expected clean MIR to verify, got {:?}",
+            clean_report.functions
+        );
+        assert_eq!(
+            clean_report.total_verified_unchecked(),
+            expected_eliminated,
+            "{label}"
+        );
+
+        force_all_unchecked(&mut mir.functions[0].body);
+        let tampered_report = verify_program(&mir);
+        assert!(
+            !tampered_report.is_ok(),
+            "{label}: expected tampered MIR to fail verification"
+        );
+        assert!(
+            tampered_report.functions[0]
+                .errors
+                .iter()
+                .any(|e| e.kind == VerificationKind::BoundsSoundness),
+            "{label}: expected BoundsSoundness, got {:?}",
+            tampered_report.functions[0].errors
+        );
+    }
 }

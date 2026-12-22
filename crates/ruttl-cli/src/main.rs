@@ -49,7 +49,8 @@ fn print_usage() {
            check <file>                                    Parse and lower a Ruttl/Rust file to MIR\n\
            verify <file> [--opt-level N] [--json]          Verify contracts and optimization soundness\n\
            build <file> [-o <out>] [--bin|--lib]           Compile with verified optimizations\n\
-                        [--opt-level N] [--target-cpu <cpu>] [--emit-mir] [--emit-rust]\n\
+                        [--opt-level N] [--target-cpu <cpu>] [--no-cache] [--cache-dir <dir>]\n\
+                        [--emit-mir] [--emit-rust]\n\
            bench [--iterations N] [--json]                 Run baseline Rust vs Ruttl benchmarks\n\
            compat [--json]                                 Run differential Rust compatibility checks",
         env!("CARGO_PKG_VERSION")
@@ -178,6 +179,8 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut opt_level = 3u8;
     let mut crate_type = CrateType::Lib;
     let mut target_cpu: Option<String> = None;
+    let mut use_cache = true;
+    let mut cache_dir: Option<PathBuf> = None;
     let mut emit_mir = false;
     let mut emit_rust = false;
 
@@ -208,6 +211,19 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     target_cpu = Some(cpu.to_string());
                 }
             }
+            "--no-cache" => use_cache = false,
+            "--cache-dir" => {
+                if let Some(v) = args.get(i + 1) {
+                    cache_dir = Some(PathBuf::from(v));
+                    i += 1;
+                }
+            }
+            arg if arg.starts_with("--cache-dir=") => {
+                let dir = &arg["--cache-dir=".len()..];
+                if !dir.is_empty() {
+                    cache_dir = Some(PathBuf::from(dir));
+                }
+            }
             "--bin" => crate_type = CrateType::Bin,
             "--lib" => crate_type = CrateType::Lib,
             "--emit-mir" => emit_mir = true,
@@ -233,6 +249,8 @@ fn cmd_build(args: &[String]) -> ExitCode {
         output_path: out_path.clone(),
         use_unchecked: true,
         target_cpu,
+        use_cache,
+        cache_dir,
     };
 
     match compile_source(&src, &opts) {
@@ -244,8 +262,19 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 println!("{}", artifact.emitted_rust);
             }
             if !emit_mir && !emit_rust {
+                let cache_status = if artifact.output_path.is_some() {
+                    if artifact.cache_hit {
+                        ", cache=hit"
+                    } else if !use_cache {
+                        ", cache=disabled"
+                    } else {
+                        ", cache=miss"
+                    }
+                } else {
+                    ""
+                };
                 println!(
-                    "built '{file}' (opt={}, bce={}/{}, simd_loops={}, total={} us{})",
+                    "built '{file}' (opt={}, bce={}/{}, simd_loops={}, total={} us{}{})",
                     opt_level,
                     artifact.opt_stats.bounds_checks_eliminated,
                     artifact.opt_stats.bounds_checks_total,
@@ -255,7 +284,8 @@ fn cmd_build(args: &[String]) -> ExitCode {
                         .output_path
                         .as_ref()
                         .map(|p| format!(", out={}", p.display()))
-                        .unwrap_or_default()
+                        .unwrap_or_default(),
+                    cache_status
                 );
             }
             ExitCode::SUCCESS

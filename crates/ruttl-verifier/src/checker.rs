@@ -262,11 +262,15 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
                 let is_float =
                     ty.as_ref().is_some_and(is_float_type) || is_float_rvalue(rvalue, ctx);
                 verify_rvalue_bounds(rvalue, target_ty, is_float, env, ctx);
-                let iv = eval_rvalue_interval(rvalue, target_ty, env);
-                let slice_alias = match rvalue {
-                    Rvalue::SliceLen(slice) => Some(slice.clone()),
-                    _ => None,
-                };
+                let mut iv = eval_rvalue_interval(rvalue, target_ty, env);
+                let slice_len_offset = derive_slice_len_offset(rvalue, env);
+                let (tightened_lo, affine_upper_offsets) = derive_affine_bounds(rvalue, env);
+                if let Some(lo) = tightened_lo {
+                    iv = Interval {
+                        lo: Some(iv.lo.map_or(lo, |cur| cur.max(lo))),
+                        hi: iv.hi,
+                    };
+                }
                 let bool_expr =
                     rvalue_to_bool_expr(rvalue, env).filter(|e| !expr_mentions_ident(e, name));
                 env.invalidate_var(name);
@@ -279,8 +283,11 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
                     env.set_var_type(name.clone(), int_ty);
                 }
                 env.set_interval(name.clone(), iv);
-                if let Some(slice) = slice_alias {
-                    env.set_slice_len_var(name.clone(), slice);
+                if let Some((slice, offset)) = slice_len_offset {
+                    env.set_slice_len_offset(name.clone(), slice, offset);
+                }
+                for (slice, hi_offset) in affine_upper_offsets {
+                    env.assert_var_lt_slice_len_offset(name, &slice, hi_offset);
                 }
                 if let Some(expr) = bool_expr {
                     env.set_bool_expr(name.clone(), expr);
@@ -292,11 +299,15 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
                     .or_else(|| infer_rvalue_int_type(rvalue, env, ctx));
                 let is_float = ctx.float_vars.contains(dst) || is_float_rvalue(rvalue, ctx);
                 verify_rvalue_bounds(rvalue, target_ty, is_float, env, ctx);
-                let iv = eval_rvalue_interval(rvalue, target_ty, env);
-                let slice_alias = match rvalue {
-                    Rvalue::SliceLen(slice) => Some(slice.clone()),
-                    _ => None,
-                };
+                let mut iv = eval_rvalue_interval(rvalue, target_ty, env);
+                let slice_len_offset = derive_slice_len_offset(rvalue, env);
+                let (tightened_lo, affine_upper_offsets) = derive_affine_bounds(rvalue, env);
+                if let Some(lo) = tightened_lo {
+                    iv = Interval {
+                        lo: Some(iv.lo.map_or(lo, |cur| cur.max(lo))),
+                        hi: iv.hi,
+                    };
+                }
                 let bool_expr =
                     rvalue_to_bool_expr(rvalue, env).filter(|e| !expr_mentions_ident(e, dst));
                 env.invalidate_var(dst);
@@ -307,8 +318,11 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
                     env.set_var_type(dst.clone(), int_ty);
                 }
                 env.set_interval(dst.clone(), iv);
-                if let Some(slice) = slice_alias {
-                    env.set_slice_len_var(dst.clone(), slice);
+                if let Some((slice, offset)) = slice_len_offset {
+                    env.set_slice_len_offset(dst.clone(), slice, offset);
+                }
+                for (slice, hi_offset) in affine_upper_offsets {
+                    env.assert_var_lt_slice_len_offset(dst, &slice, hi_offset);
                 }
                 if let Some(expr) = bool_expr {
                     env.set_bool_expr(dst.clone(), expr);
@@ -352,11 +366,43 @@ fn verify_stmts(stmts: &[MirStmt], env: &mut ConstraintEnv, ctx: &mut VerifyCtx<
                 ..
             } => {
                 let mut inner_env = env.clone();
-                if matches!(start, Operand::ConstInt(0)) && !*inclusive {
-                    inner_env.set_var_type(var.clone(), IntType::Usize);
-                    inner_env.set_interval(var.clone(), IntType::Usize.bounds());
-                    if let LoopBound::SliceLen(slice_name) = end {
-                        inner_env.assert_var_lt_slice_len(var, slice_name);
+                inner_env.invalidate_var(var);
+                if let Operand::ConstInt(lo) = start {
+                    if *lo >= 0 {
+                        let resolved_end = match end {
+                            LoopBound::SliceLen(slice_name) => Some((slice_name.clone(), 0i64)),
+                            LoopBound::Operand(Operand::Var(end_var)) => env
+                                .get_slice_len_offset(end_var)
+                                .map(|(s, o)| (s.to_string(), o)),
+                            _ => None,
+                        };
+                        if let Some((slice_name, end_offset)) = resolved_end {
+                            inner_env.set_var_type(var.clone(), IntType::Usize);
+                            inner_env.set_interval(
+                                var.clone(),
+                                Interval {
+                                    lo: Some(*lo as i128),
+                                    hi: IntType::Usize.bounds().hi,
+                                },
+                            );
+                            let hi_offset = if *inclusive {
+                                0i64.checked_sub(end_offset).and_then(|v| v.checked_sub(1))
+                            } else {
+                                0i64.checked_sub(end_offset)
+                            };
+                            if let Some(hi_offset) = hi_offset {
+                                inner_env.assert_var_lt_slice_len_offset(
+                                    var,
+                                    &slice_name,
+                                    hi_offset,
+                                );
+                            }
+                        } else if *lo == 0 && !*inclusive {
+                            inner_env.set_var_type(var.clone(), IntType::Usize);
+                            inner_env.set_interval(var.clone(), IntType::Usize.bounds());
+                        } else {
+                            inner_env.set_interval(var.clone(), Interval::at_least(*lo as i128));
+                        }
                     }
                 }
                 // Invalidate relational bounds and widen intervals for variables mutated inside the loop.
@@ -925,6 +971,133 @@ fn is_operand_in_bounds(index: &Operand, slice: &str, env: &ConstraintEnv) -> bo
         Operand::Var(v) => env.is_var_in_bounds(v, slice),
         Operand::ConstInt(k) => env.is_const_in_bounds(*k, slice),
         _ => false,
+    }
+}
+
+fn derive_slice_len_offset(rvalue: &Rvalue, env: &ConstraintEnv) -> Option<(String, i64)> {
+    match rvalue {
+        Rvalue::SliceLen(slice) => Some((slice.clone(), 0)),
+        Rvalue::Use(Operand::Var(src)) => env
+            .get_slice_len_offset(src)
+            .map(|(slice, off)| (slice.to_string(), off)),
+        Rvalue::Binary {
+            op: BinOp::Add,
+            lhs: Operand::Var(src),
+            rhs: Operand::ConstInt(c),
+        }
+        | Rvalue::Binary {
+            op: BinOp::Add,
+            lhs: Operand::ConstInt(c),
+            rhs: Operand::Var(src),
+        } => {
+            let (slice, off) = env.get_slice_len_offset(src)?;
+            let new_off = off.checked_add(*c)?;
+            Some((slice.to_string(), new_off))
+        }
+        Rvalue::Binary {
+            op: BinOp::Sub,
+            lhs: Operand::Var(src),
+            rhs: Operand::ConstInt(c),
+        } => {
+            let (slice, off) = env.get_slice_len_offset(src)?;
+            let new_off = off.checked_sub(*c)?;
+            Some((slice.to_string(), new_off))
+        }
+        _ => None,
+    }
+}
+
+fn derive_affine_bounds(
+    rvalue: &Rvalue,
+    env: &ConstraintEnv,
+) -> (Option<i128>, Vec<(String, i64)>) {
+    match rvalue {
+        Rvalue::Use(Operand::Var(src)) => {
+            let offsets = env.get_var_lt_slice_len_offsets(src).into_iter().collect();
+            (None, offsets)
+        }
+        Rvalue::Binary {
+            op: BinOp::Add,
+            lhs: Operand::Var(src),
+            rhs: Operand::ConstInt(c),
+        }
+        | Rvalue::Binary {
+            op: BinOp::Add,
+            lhs: Operand::ConstInt(c),
+            rhs: Operand::Var(src),
+        } => {
+            let src_offsets = env.get_var_lt_slice_len_offsets(src);
+            if src_offsets.is_empty() {
+                return (None, Vec::new());
+            }
+            let src_lo = env.get_interval(src).lo.and_then(|l| i64::try_from(l).ok());
+            let new_lo = src_lo.and_then(|lo| lo.checked_add(*c));
+            let mut out = Vec::new();
+            let mut has_non_neg_hi = false;
+            for (slice, hi_offset) in src_offsets {
+                let Some(new_hi) = hi_offset.checked_sub(*c) else {
+                    continue;
+                };
+                let safe = if *c == 0 {
+                    true
+                } else if *c > 0 {
+                    src_lo.is_some_and(|lo| lo >= 0) && new_hi >= 0
+                } else {
+                    new_lo.is_some_and(|l| l >= 0)
+                };
+                if safe {
+                    if new_hi >= 0 {
+                        has_non_neg_hi = true;
+                    }
+                    out.push((slice, new_hi));
+                }
+            }
+            let tightened_lo = if has_non_neg_hi {
+                new_lo.filter(|&l| l >= 0).map(i128::from)
+            } else {
+                None
+            };
+            (tightened_lo, out)
+        }
+        Rvalue::Binary {
+            op: BinOp::Sub,
+            lhs: Operand::Var(src),
+            rhs: Operand::ConstInt(c),
+        } => {
+            let src_offsets = env.get_var_lt_slice_len_offsets(src);
+            if src_offsets.is_empty() {
+                return (None, Vec::new());
+            }
+            let src_lo = env.get_interval(src).lo.and_then(|l| i64::try_from(l).ok());
+            let new_lo = src_lo.and_then(|lo| lo.checked_sub(*c));
+            let mut out = Vec::new();
+            let mut has_non_neg_hi = false;
+            for (slice, hi_offset) in src_offsets {
+                let Some(new_hi) = hi_offset.checked_add(*c) else {
+                    continue;
+                };
+                let safe = if *c == 0 {
+                    true
+                } else if *c > 0 {
+                    new_lo.is_some_and(|l| l >= 0)
+                } else {
+                    src_lo.is_some_and(|lo| lo >= 0) && new_hi >= 0
+                };
+                if safe {
+                    if new_hi >= 0 {
+                        has_non_neg_hi = true;
+                    }
+                    out.push((slice, new_hi));
+                }
+            }
+            let tightened_lo = if has_non_neg_hi {
+                new_lo.filter(|&l| l >= 0).map(i128::from)
+            } else {
+                None
+            };
+            (tightened_lo, out)
+        }
+        _ => (None, Vec::new()),
     }
 }
 
